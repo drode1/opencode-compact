@@ -5,10 +5,17 @@ import { lastUsage, modelWindow } from "./usage-source.js";
 interface Snapshot extends Usage {
 	slots: number;
 	at: number;
-	elapsed?: number;
+	started: number;
 }
 
 const snapshots = new Map<string, Snapshot>();
+
+function startedAt(messages: unknown, fallback: number): number {
+	if (!Array.isArray(messages) || messages.length === 0) return fallback;
+	const first = messages[0] as Record<string, unknown> | undefined;
+	const created = (first?.time as Record<string, unknown> | undefined)?.created;
+	return typeof created === "number" && Number.isFinite(created) ? created : fallback;
+}
 
 export default Plugin.define({
 	id: "opencode-compact",
@@ -28,28 +35,22 @@ export default Plugin.define({
 
 		const registration = await ctx.session.hook("context", async (event) => {
 			const now = Date.now();
-			const stored = await ctx.session.context({ sessionID: event.sessionID }).catch((error: unknown) => {
-				void Bun?.write?.("/tmp/oc-debug.json", JSON.stringify({ error: String(error) })).catch?.(() => undefined);
-				return undefined;
-			});
-			if (stored) {
-				const last = stored[stored.length - 1] as Record<string, unknown> | undefined;
-				void Bun?.write?.("/tmp/oc-debug.json", JSON.stringify({ count: stored.length, last: last && { type: last.type, tokens: last.tokens } })).catch?.(() => undefined);
-			}
-			const usage = stored ? lastUsage(stored) : {};
+			const stored = await ctx.session.context({ sessionID: event.sessionID }).catch(() => undefined);
+			const source = stored && stored.length > 0 ? stored : event.messages;
+			const usage = lastUsage(source);
 			const window = modelWindow(models, event.model.providerID, event.model.id);
 			const previous = snapshots.get(event.sessionID);
-			const elapsed = previous?.elapsed ?? 0;
+			const started = previous?.started ?? startedAt(source, now);
 			snapshots.set(event.sessionID, {
 				...usage,
 				window,
 				slots: (previous?.slots ?? 0) + 1,
 				at: now,
-				elapsed,
+				started,
 			});
 			event.system.push({
 				type: "text",
-				text: contextLine({ used: usage.used, window, now, elapsed }),
+				text: contextLine({ used: usage.used, window, now, elapsed: now - started }),
 			});
 		});
 
@@ -64,14 +65,13 @@ export default Plugin.define({
 					if (!snapshot) {
 						return { content: "Context usage unknown: no model request has been recorded in this session yet." };
 					}
-					return {
-						content: `${contextLine({
-							used: snapshot.used,
-							window: snapshot.window,
-							now: snapshot.at,
-							elapsed: snapshot.elapsed,
-						})} | requests ${snapshot.slots}`,
-					};
+					const line = contextLine({
+						used: snapshot.used,
+						window: snapshot.window,
+						now: snapshot.at,
+						elapsed: snapshot.at - snapshot.started,
+					});
+					return { content: line + " | requests " + snapshot.slots };
 				},
 			});
 			editor.add({
@@ -100,14 +100,10 @@ export default Plugin.define({
 						value: summary,
 					});
 					const admitted = await ctx.session.compact({ sessionID: context.sessionID });
-					snapshots.set(context.sessionID, {
-						slots: 0,
-						at: Date.now(),
-						elapsed: snapshots.get(context.sessionID)?.elapsed ?? 0,
-					});
-					return {
-						content: `Compaction admitted (${String((admitted as { id?: unknown })?.id ?? "queued")}). Continue the same task; the checkpoint is carried into the next request.`,
-					};
+					const previous = snapshots.get(context.sessionID);
+					if (previous) snapshots.set(context.sessionID, { ...previous, slots: 0, at: Date.now() });
+					const id = String((admitted as { id?: unknown } | undefined)?.id ?? "queued");
+					return { content: "Compaction admitted (" + id + "). Continue the same task; the checkpoint is carried into the next request." };
 				},
 			});
 		});
