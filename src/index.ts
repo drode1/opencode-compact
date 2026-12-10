@@ -28,7 +28,14 @@ export default Plugin.define({
 
 		const registration = await ctx.session.hook("context", async (event) => {
 			const now = Date.now();
-			const stored = await ctx.session.context({ sessionID: event.sessionID }).catch(() => undefined);
+			const stored = await ctx.session.context({ sessionID: event.sessionID }).catch((error: unknown) => {
+				void Bun?.write?.("/tmp/oc-debug.json", JSON.stringify({ error: String(error) })).catch?.(() => undefined);
+				return undefined;
+			});
+			if (stored) {
+				const last = stored[stored.length - 1] as Record<string, unknown> | undefined;
+				void Bun?.write?.("/tmp/oc-debug.json", JSON.stringify({ count: stored.length, last: last && { type: last.type, tokens: last.tokens } })).catch?.(() => undefined);
+			}
 			const usage = stored ? lastUsage(stored) : {};
 			const window = modelWindow(models, event.model.providerID, event.model.id);
 			const previous = snapshots.get(event.sessionID);
