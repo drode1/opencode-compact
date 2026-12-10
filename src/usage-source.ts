@@ -1,4 +1,4 @@
-import type { Usage } from "./context-usage.js";
+import { occupied, type Usage } from "./context-usage.js";
 
 /**
  * Reads the token count of the last assistant message. OpenCode stores usage on the
@@ -10,7 +10,7 @@ export function lastUsage(messages: readonly unknown[]): Usage {
 		const message = messages[index];
 		if (!message || typeof message !== "object") continue;
 		const record = message as Record<string, unknown>;
-		const role = record.role ?? (record as { info?: { role?: unknown } }).info?.role;
+		const role = record.type ?? record.role ?? (record as { info?: { role?: unknown } }).info?.role;
 		if (role !== "assistant") continue;
 		const usage = readUsage(record);
 		if (usage) return usage;
@@ -19,26 +19,25 @@ export function lastUsage(messages: readonly unknown[]): Usage {
 }
 
 function readUsage(record: Record<string, unknown>): Usage | undefined {
-	const candidates = [record.usage, record.tokens, (record.info as Record<string, unknown> | undefined)?.usage];
+	const candidates = [record.tokens, record.usage, (record.info as Record<string, unknown> | undefined)?.usage];
 	for (const candidate of candidates) {
 		if (!candidate || typeof candidate !== "object") continue;
 		const usage = candidate as Record<string, unknown>;
 		const total = number(usage.total) ?? number(usage.totalTokens);
+		if (total !== undefined) return { used: total };
 		const input = number(usage.input) ?? number(usage.promptTokens);
 		const output = number(usage.output) ?? number(usage.completionTokens);
-		if (total !== undefined) return { used: total };
-		if (input !== undefined || output !== undefined) {
-			return { used: (input ?? 0) + (output ?? 0) + cacheTokens(usage) };
-		}
+		if (input === undefined && output === undefined) continue;
+		const reasoning = number(usage.reasoning) ?? 0;
+		return { used: occupied(input ?? 0, (output ?? 0) + reasoning, cacheRead(usage)) };
 	}
 	return undefined;
 }
 
-function cacheTokens(usage: Record<string, unknown>): number {
+function cacheRead(usage: Record<string, unknown>): number {
 	const cache = usage.cache;
 	if (!cache || typeof cache !== "object") return 0;
-	const record = cache as Record<string, unknown>;
-	return (number(record.read) ?? 0) + (number(record.write) ?? 0);
+	return number((cache as Record<string, unknown>).read) ?? 0;
 }
 
 function number(value: unknown): number | undefined {

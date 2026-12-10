@@ -9,6 +9,11 @@ export interface Usage {
 	window?: number;
 }
 
+/** Prompt, cache read and produced tokens describe how much of the window the next request needs. */
+export function occupied(input: number, output: number, cacheRead: number): number {
+	return input + cacheRead + output;
+}
+
 export interface LineInput extends Usage {
 	/** Milliseconds since the session started, when the session start is known. */
 	elapsed?: number;

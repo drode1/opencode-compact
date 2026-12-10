@@ -49,7 +49,7 @@ test("usage читается из последнего ответа ассист
 		{ role: "assistant", usage: { input: 100, output: 20, cache: { read: 5, write: 1 } } },
 		{ role: "user" },
 	];
-	expect(lastUsage(messages)).toEqual({ used: 126 });
+	expect(lastUsage(messages)).toEqual({ used: 125 });
 	expect(lastUsage([{ role: "user" }])).toEqual({});
 	expect(lastUsage([{ role: "assistant", tokens: { total: 42 } }])).toEqual({ used: 42 });
 });
