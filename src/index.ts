@@ -10,23 +10,36 @@ interface Snapshot extends Usage {
 
 const snapshots = new Map<string, Snapshot>();
 
-function elapsedSince(started: number | undefined, now: number): number | undefined {
-	if (started === undefined || !Number.isFinite(started) || started > now) return undefined;
-	return now - started;
-}
-
 export default Plugin.define({
 	id: "opencode-compact",
 	async setup(ctx) {
+		let models = await ctx.model.list().catch(() => undefined);
+		const controller = new AbortController();
+		void (async () => {
+			try {
+				for await (const event of ctx.event.subscribe({ types: ["model.updated"], signal: controller.signal })) {
+					void event;
+					models = await ctx.model.list().catch(() => models);
+				}
+			} catch {
+				// The stream is optional; a missing refresh keeps the last known windows.
+			}
+		})();
+
 		const registration = await ctx.session.hook("context", async (event) => {
 			const now = Date.now();
-			const usage = lastUsage(event.messages);
-			const models = await ctx.model.list().catch(() => undefined);
+			const stored = await ctx.session.context({ sessionID: event.sessionID }).catch(() => undefined);
+			const usage = stored ? lastUsage(stored) : {};
 			const window = modelWindow(models, event.model.providerID, event.model.id);
-			const session = snapshots.get(event.sessionID);
-			const slots = (session?.slots ?? 0) + 1;
-			const elapsed = session?.elapsed ?? 0;
-			snapshots.set(event.sessionID, { ...usage, window, slots, at: now, elapsed });
+			const previous = snapshots.get(event.sessionID);
+			const elapsed = previous?.elapsed ?? 0;
+			snapshots.set(event.sessionID, {
+				...usage,
+				window,
+				slots: (previous?.slots ?? 0) + 1,
+				at: now,
+				elapsed,
+			});
 			event.system.push({
 				type: "text",
 				text: contextLine({ used: usage.used, window, now, elapsed }),
@@ -61,32 +74,39 @@ export default Plugin.define({
 				input: {
 					type: "object",
 					properties: {
-						summary: { type: "string", description: "Goal, current state, next actions, decisions and task-specific facts." },
+						summary: {
+							type: "string",
+							description: "Goal, current state, next actions, decisions and task-specific facts.",
+						},
 					},
 					required: ["summary"],
 					additionalProperties: false,
 				},
 				options: { codemode: true },
 				execute: async (input, context) => {
-					const summary = typeof (input as { summary?: unknown }).summary === "string" ? (input as { summary: string }).summary.trim() : "";
+					const raw = (input as { summary?: unknown }).summary;
+					const summary = typeof raw === "string" ? raw.trim() : "";
 					if (!summary) return { content: "Compaction needs a non-empty summary." };
 					await ctx.session.instructions.entry.put({
 						sessionID: context.sessionID,
 						key: "checkpoint",
 						value: summary,
 					});
-					await ctx.session.compact({ sessionID: context.sessionID });
+					const admitted = await ctx.session.compact({ sessionID: context.sessionID });
 					snapshots.set(context.sessionID, {
 						slots: 0,
 						at: Date.now(),
 						elapsed: snapshots.get(context.sessionID)?.elapsed ?? 0,
 					});
-					return { content: "Compaction admitted. Continue the same task; the checkpoint is carried into the next request." };
+					return {
+						content: `Compaction admitted (${String((admitted as { id?: unknown })?.id ?? "queued")}). Continue the same task; the checkpoint is carried into the next request.`,
+					};
 				},
 			});
 		});
 
 		return async () => {
+			controller.abort();
 			await registration.dispose();
 			await tools.dispose();
 		};
