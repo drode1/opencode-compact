@@ -1,5 +1,7 @@
-// Research probe only. This does not verify a completed compaction or model visibility.
-// It creates two synthetic sessions and inspects only their pending inbox items.
+// Manual probe against a running OpenCode (`npm run probe:live`); not part of `npm run check`.
+// Checks the server contract `compact` relies on: a queued compaction is admitted per session,
+// can be cancelled before delivery and does not leak into a child session's inbox.
+// It does not verify a completed compaction or model visibility. The two synthetic sessions it creates stay in OpenCode.
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 

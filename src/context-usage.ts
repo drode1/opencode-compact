@@ -1,35 +1,26 @@
-/** Shared, dependency-free helpers for the context line and the reminder threshold. */
+/** Formatting of the per-request context line and the compaction reminder. */
 
-export const REMINDER_SHARE = 0.8;
+/** Share of the window from which the line asks the agent to checkpoint and compact. */
+const REMINDER_SHARE = 0.8;
 
-export interface Usage {
-	/** Tokens already occupied in the model window, when a count is available. */
+export interface LineInput {
+	/** Tokens already occupied in the model window, when measured. */
 	used?: number;
-	/** Window size of the model serving this request, when it is known. */
+	/** Window size of the model serving this request, when known. */
 	window?: number;
-}
-
-/** Prompt, cache read and produced tokens describe how much of the window the next request needs. */
-export function occupied(input: number, output: number, cacheRead: number): number {
-	return input + cacheRead + output;
-}
-
-export interface LineInput extends Usage {
 	/** Milliseconds since the session started, when the session start is known. */
 	elapsed?: number;
 	/** Wall clock of this request. */
 	now: number;
-	timeZone?: string;
 }
 
 const pad = (value: number) => String(value).padStart(2, "0");
 
-/** Local wall clock with an explicit UTC offset, so a line never depends on the reader. */
+/** Wall clock without seconds and with an explicit UTC offset (or the given IANA zone name). */
 export function stamp(now: number, timeZone?: string): string {
 	const date = new Date(now);
-	const zone = timeZone ?? "local";
 	const parts = new Intl.DateTimeFormat("en-CA", {
-		timeZone: timeZone,
+		timeZone,
 		year: "numeric",
 		month: "2-digit",
 		day: "2-digit",
@@ -37,14 +28,13 @@ export function stamp(now: number, timeZone?: string): string {
 		minute: "2-digit",
 		hour12: false,
 	}).formatToParts(date);
-	const get = (type: string) => parts.find((part) => part.type === type)?.value ?? "";
+	const get = (type: Intl.DateTimeFormatPartTypes) => parts.find((part) => part.type === type)?.value ?? "";
 	const offsetMinutes = -date.getTimezoneOffset();
-	const sign = offsetMinutes < 0 ? "-" : "+";
-	const offset = `${sign}${pad(Math.floor(Math.abs(offsetMinutes) / 60))}:${pad(Math.abs(offsetMinutes) % 60)}`;
-	return `${get("year")}-${get("month")}-${get("day")} ${get("hour")}:${get("minute")} ${zone === "local" ? offset : zone}`;
+	const offset = `${offsetMinutes < 0 ? "-" : "+"}${pad(Math.floor(Math.abs(offsetMinutes) / 60))}:${pad(Math.abs(offsetMinutes) % 60)}`;
+	return `${get("year")}-${get("month")}-${get("day")} ${get("hour")}:${get("minute")} ${timeZone ?? offset}`;
 }
 
-/** Duration in whole minutes and seconds; unknown stays explicit instead of guessed. */
+/** Duration in whole units; a missing or negative span stays "unknown". */
 export function duration(elapsed?: number): string {
 	if (elapsed === undefined || !Number.isFinite(elapsed) || elapsed < 0) return "unknown";
 	const total = Math.floor(elapsed / 1000);
@@ -54,21 +44,16 @@ export function duration(elapsed?: number): string {
 	return hours > 0 ? `${hours}h ${minutes}m` : minutes > 0 ? `${minutes}m ${seconds}s` : `${seconds}s`;
 }
 
-export function share({ used, window }: Usage): number | undefined {
-	if (used === undefined || window === undefined || window <= 0) return undefined;
-	return used / window;
-}
-
-/**
- * One compact line for the agent. Numbers that are not measured stay "unknown";
- * the line never replaces a measurement with an estimate.
- */
-export function contextLine(input: LineInput): string {
-	const ratio = share(input);
-	const parts = [`time ${stamp(input.now, input.timeZone)}`, `session ${duration(input.elapsed)}`];
-	parts.push(ratio !== undefined ? `${Math.max(0, input.window! - input.used!)} left of ${input.window}` : "tokens unknown");
-	parts.push(ratio === undefined ? "window unknown" : `${Math.round(ratio * 100)}% used`);
-	if (ratio !== undefined && ratio >= REMINDER_SHARE) {
+/** One line for the agent. Unmeasured numbers stay "unknown" instead of being estimated. */
+export function contextLine({ used, window, elapsed, now }: LineInput): string {
+	const parts = [`time ${stamp(now)}`, `session ${duration(elapsed)}`];
+	if (used === undefined || window === undefined || window <= 0) {
+		parts.push("tokens unknown", "window unknown");
+		return parts.join(" | ");
+	}
+	const ratio = used / window;
+	parts.push(`${Math.max(0, window - used)} left of ${window}`, `${Math.round(ratio * 100)}% used`);
+	if (ratio >= REMINDER_SHARE) {
 		parts.push("context is nearly full: write a checkpoint and call compact when this step ends");
 	}
 	return parts.join(" | ");
