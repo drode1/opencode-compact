@@ -19,7 +19,8 @@ test("ровно на пороге напоминание появляется",
 });
 
 test("выше порога напоминание остаётся", () => {
-	expect(contextLine({ used: 9500, window: 10000, now })).toContain("95% used");
+	expect(contextLine({ used: 9500, window: 10000, now })).toContain("checkpoint");
+	expect(contextLine({ used: 11000, window: 10000, now })).toContain("0 left of 10000");
 });
 
 test("uncertain числа не подменяются оценкой", () => {

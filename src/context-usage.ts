@@ -64,10 +64,9 @@ export function share({ used, window }: Usage): number | undefined {
  * the line never replaces a measurement with an estimate.
  */
 export function contextLine(input: LineInput): string {
-	const known = input.used !== undefined && input.window !== undefined;
-	const parts = [`time ${stamp(input.now, input.timeZone)}`, `session ${duration(input.elapsed)}`];
-	parts.push(known ? `${input.window! - input.used!} left of ${input.window}` : "tokens unknown");
 	const ratio = share(input);
+	const parts = [`time ${stamp(input.now, input.timeZone)}`, `session ${duration(input.elapsed)}`];
+	parts.push(ratio !== undefined ? `${Math.max(0, input.window! - input.used!)} left of ${input.window}` : "tokens unknown");
 	parts.push(ratio === undefined ? "window unknown" : `${Math.round(ratio * 100)}% used`);
 	if (ratio !== undefined && ratio >= REMINDER_SHARE) {
 		parts.push("context is nearly full: write a checkpoint and call compact when this step ends");
