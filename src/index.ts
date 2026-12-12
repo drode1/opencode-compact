@@ -13,7 +13,7 @@ interface Snapshot {
 }
 
 export default Plugin.define({
-	id: "opencode-compact",
+	id: "compact",
 	async setup(ctx) {
 		const snapshots = new Map<string, Snapshot>();
 		let models: ModelList | undefined = await ctx.model.list().catch(() => undefined);
