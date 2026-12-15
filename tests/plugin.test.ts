@@ -98,11 +98,11 @@ async function start(stored: Record<string, StoredMessage[]> = {}, options: { co
 	};
 }
 
-const tokens = (input: number, output: number, reasoning: number, read: number) => ({
+const tokens = (input: number, output: number, reasoning: number, read: number, write = 0) => ({
 	input,
 	output,
 	reasoning,
-	cache: { read, write: 999 },
+	cache: { read, write },
 });
 
 test("строка запроса считает последний измеренный ответ и окно модели", async () => {
@@ -121,6 +121,30 @@ test("строка запроса считает последний измере
 	expect(line).toContain("session 1m 5s");
 	expect(line).toContain("2000 left of 10000 | 80% used");
 	expect(line).toContain("write a checkpoint and call compact");
+});
+
+test("порог Astra учитывает входной лимит и запись в кеш", async () => {
+	const time = { created: Date.now() };
+	const host = await start({
+		before: [{ type: "assistant", time, tokens: tokens(217_000, 300, 100, 100, 99) }],
+		at: [{ type: "assistant", time, tokens: tokens(217_000, 300, 100, 100, 100) }],
+	});
+	await host.updateModels({ data: [{ ...model, limit: { context: 400_000, input: 272_000 } }] });
+	expect(await host.request("before")).not.toContain("call compact");
+	expect(await host.request("at")).toContain("54400 left of 272000 | 80% used");
+	expect(await host.tool("context_usage", "at")).toContain("call compact");
+	await host.cleanup();
+});
+
+test("окно ограничено контекстом, нулевой или отсутствующий лимит не участвует", async () => {
+	const host = await start({ s: [{ type: "assistant", time: { created: Date.now() }, tokens: tokens(100, 0, 0, 0) }] });
+	for (const limit of [{ input: 2000, context: 1000 }, { input: 1000 }, { input: 0, context: 1000 }, { input: 1000, context: 0 }]) {
+		await host.updateModels({ data: [{ ...model, limit }] });
+		expect(await host.request("s")).toContain("900 left of 1000 | 10% used");
+	}
+	await host.updateModels({ data: [{ ...model, limit: { input: 0, context: 0 } }] });
+	expect(await host.request("s")).toContain("window unknown");
+	await host.cleanup();
 });
 
 test("без сохранённого контекста числа не угадываются", async () => {
