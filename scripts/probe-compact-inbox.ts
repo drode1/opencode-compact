@@ -5,7 +5,7 @@
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 
-const cli = process.env.OPENCODE_CLI ?? "/Applications/OpenCode (Rune).app/Contents/Resources/opencode-cli";
+const cli = process.env.OPENCODE_CLI ?? "/Applications/OpenCode Dev.app/Contents/Resources/opencode-cli";
 
 function api(method: string, path: string, body?: object): any {
   const args = ["api", method, path];
