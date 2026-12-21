@@ -2,6 +2,8 @@
 export interface StoredMessage {
 	readonly type: string;
 	readonly time: { readonly created: number };
+	readonly status?: string;
+	readonly reason?: string;
 	readonly tokens?: {
 		readonly input: number;
 		readonly output: number;
@@ -21,10 +23,15 @@ export interface ModelList {
 
 /**
  * Tokens measured for the last answered request, including cache reads and writes.
- * Without a measured assistant message the count stays unknown.
+ * Without a measured assistant message after the latest compaction the count stays unknown.
  */
-export function lastUsage(messages: readonly StoredMessage[]): number | undefined {
-	for (let index = messages.length - 1; index >= 0; index -= 1) {
+export function lastUsage(messages: readonly StoredMessage[], afterCreated?: number): number | undefined {
+	let afterCompaction = -1;
+	for (let index = 0; index < messages.length; index += 1) {
+		if (messages[index].type === "compaction" && messages[index].status === "completed") afterCompaction = index;
+	}
+	for (let index = messages.length - 1; index > afterCompaction; index -= 1) {
+		if (afterCompaction < 0 && afterCreated !== undefined && messages[index].time.created <= afterCreated) continue;
 		const { type, tokens } = messages[index];
 		if (type === "assistant" && tokens) {
 			return tokens.input + tokens.cache.read + (tokens.cache.write ?? 0) + tokens.output + tokens.reasoning;

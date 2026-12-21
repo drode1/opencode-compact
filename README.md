@@ -17,11 +17,19 @@ Reference: [pi-compact](https://github.com/alexshpunt/pi-compact) at revision `3
 
 On every model request the plugin adds a system line with the local time and UTC offset, the session length, the remaining window and the usage percentage. The numbers come from the last model response, not from the exact size of the request that is about to be sent. Without a measurement it shows `unknown`.
 
-Like OpenCode, it uses the smaller of the non-zero `limit.input` and `limit.context`; if only one is known, that one. Usage counts input tokens, cache reads and writes, output tokens and reasoning. The server also estimates new messages, so auto-compaction may start before the reminder.
+Like OpenCode, it uses the smaller of the non-zero `limit.input` and `limit.context`; if only one is known, that one. Usage counts input tokens, cache reads and writes, output tokens and reasoning. Automatic compaction is off by default; enable it explicitly with `"options": { "auto": true }`.
 
 - `context_usage()` returns the last snapshot of the session and the number of model requests since the plugin started or since the last `compact`.
 - From 80% of the window the line suggests finishing the stage and calling `compact({summary})`. The reminder itself does not compact anything.
+- When a model turn becomes idle, automatic compaction queues with `delivery: "queue"` at 55% measured usage and at least 30% growth since the post-compaction baseline, or from zero before the first compaction. It waits only for a running `shell` or `codemode` owned by that same session; descendant work and `subagent` entries are not treated as the parent's work. Unknown usage is never estimated for this decision.
+- Manual, idle, stage and native compactions share a per-session guard. A native compaction that overlaps an already queued automatic request makes automatic compaction unavailable for that session; a manual checkpoint can attach to the existing request but does not enqueue a duplicate.
+- `compact_stage({summary})` is an explicit stage signal, not mid-turn compaction. Even if called while the model is working, it stores the checkpoint and waits for the idle hook; it does not interrupt the current model/tool turn. It can compact below the 55% idle threshold only when measured usage is at least `ceil(30% × window)` and growth since the first measurement of this session or after the last completed compaction is at least `ceil(15% × window)`. The stage checkpoint is saved separately and compaction is queued with `delivery: "queue"`. This growth is a measurable potential-reclaim gate, not a guarantee of the provider's actual token savings.
+- The public `session.compaction.ended` event has no request `inputID`. The controller therefore accepts an end only for the active session and matching compaction reason, with an event time no earlier than its start. An overlap or lost event can leave automatic compaction disabled rather than risk a duplicate; manual compaction remains available after a confirmed failure.
 - `compact` saves the given checkpoint in the session instructions and requests the regular OpenCode compaction. The tool answer confirms that the request was queued, not that compaction finished. The plugin never deletes history on disk.
+- After a successful stage compaction, the plugin sends one stable-ID synthetic continuation with `delivery: "steer"`. On isolated OpenCode Dev `v0.0.0-dev-1564`, the probe observed the next model request without another CLI or user prompt. The synthetic input is a control continuation, not a new user task, and may not appear as an ordinary stored context message; the probe checks the following model request instead. Its text and description stay generic; the full checkpoint is only in session instructions and the next model request once. This server behavior is version-dependent and has not been verified on `v0.0.0-dev-1554` in this environment.
+- After any compaction, the first measured response establishes a new baseline. A failed automatic request waits for 5% more measured usage before retrying. After three failed attempts, automatic compaction disables itself, while manual `compact` remains available.
+
+Automatic compaction stays off when `auto` is omitted or set to `false`; set `"options": { "auto": true }` to opt in.
 
 ## Install
 
@@ -31,12 +39,35 @@ Add a released tag to the `plugins` array in `opencode.json`:
 "git+https://github.com/drode1/opencode-compact.git#vX.Y.Z"
 ```
 
+For example, the plugin object can include options:
+
+```json
+{
+  "plugins": [
+    {
+      "package": "git+https://github.com/drode1/opencode-compact.git#vX.Y.Z",
+      "options": { "auto": true }
+    }
+  ]
+}
+```
+
 ## Development
 
 ```sh
 npm ci
 npm run check   # typecheck, bun tests, version check
 ```
+
+The opt-in local CLI probe defaults to OpenCode Dev `v0.0.0-dev-1554` and a loopback-only synthetic model. It creates sessions in an isolated temporary data directory, checks the exact 30,000-token growth boundary for a 200,000-token window, observes a simulated decrease from 95,030 to 20,030 tokens, and verifies one checkpoint-bearing continuation without a second CLI prompt or duplicate compaction. It also checks queued-message order during compaction. The in-memory Fleet receiver simulator checks payload shape and that a synthetic control payload is not classified as a task assignment. It does not test actual Fleet events, delivery, authentication or end-to-end integration; no Fleet endpoint is configured or contacted. These token counts are synthetic probe measurements, not a promise of real-provider savings. The installed local CLI was `v0.0.0-dev-1564`; `v0.0.0-dev-1554` was not available, so the successful run used the explicit `OPENCODE_EXPECTED_VERSION=v0.0.0-dev-1564` override. The probe is not part of `npm run check`:
+
+The probe also observes runtime `experimental.step`: registration was accepted and nine callbacks exposed `sessionID`, `first` and `messages` on the tested `v0.0.0-dev-1564`. This hook is experimental and absent from the public `@opencode/plugin` 2.5.1 hook types, so its payload and availability are not a stable contract and production code does not rely on it.
+
+```sh
+node scripts/probe-compact-auto-local.mjs
+```
+
+Use `OPENCODE_CLI` to point to the CLI binary, `OPENCODE_EXPECTED_VERSION` to explicitly allow its reported version instead of the default `v0.0.0-dev-1554`, or `OPENCODE_AUTO_TEST_DIR` to choose the temporary parent directory.
 
 ## License
 

@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
 import type { Plugin } from "@opencode/plugin";
 import plugin from "../src/index.js";
+import { compactID, stageContinuationID } from "../src/auto-compact.js";
 import type { ModelList, StoredMessage } from "../src/usage-source.js";
+import { IsolatedFleetReceiverSimulator } from "./fleet-receiver-simulator.js";
 
 interface ContextEvent {
 	sessionID: string;
@@ -17,47 +19,89 @@ interface FakeTool {
 const model = { providerID: "p", id: "m" };
 
 /** A plugin host that records what the plugin asks OpenCode to do. */
-async function start(stored: Record<string, StoredMessage[]> = {}, options: { contextFails?: boolean } = {}) {
+async function start(
+	stored: Record<string, StoredMessage[]> = {},
+	options: { contextFails?: boolean; storageSetFails?: boolean; auto?: boolean; omitAutoOption?: boolean; storage?: Map<string, string>; compactErrors?: unknown[]; syntheticErrors?: unknown[]; fleetReceiver?: IsolatedFleetReceiverSimulator } = {},
+) {
 	let models: ModelList = { data: [{ ...model, limit: { context: 10_000 } }] };
 	let hook: ((event: ContextEvent) => Promise<void>) | undefined;
-	let modelUpdated: (() => void) | undefined;
-	let nextPulled: (() => void) | undefined;
-	let subscription: AbortSignal | undefined;
+	const hooks = new Map<string, (event: any) => Promise<void>>();
 	const tools = new Map<string, FakeTool>();
 	const calls: unknown[] = [];
+	const storage = options.storage ?? new Map<string, string>();
+	const compactErrors = options.compactErrors ?? [];
+	const syntheticErrors = options.syntheticErrors ?? [];
+	const queue: { event?: unknown; error?: Error; done: ReturnType<typeof Promise.withResolvers<void>> }[] = [];
+	let wake: () => void = () => undefined;
+	let subscription: AbortSignal | undefined;
+	const subscribed = Promise.withResolvers<void>();
+	const eventFailureSeen = Promise.withResolvers<void>();
+
 	const ctx = {
+		options: options.omitAutoOption ? {} : { auto: options.auto ?? false },
+		storage: {
+			get: async (key: string) => storage.get(key),
+			set: async (key: string, value: string) => {
+				if (key === "compact-auto:v1:events-unavailable") eventFailureSeen.resolve();
+				if (options.storageSetFails) throw new Error("storage unavailable");
+				storage.set(key, value);
+			},
+			remove: async (key: string) => void storage.delete(key),
+			scan: async () => ({ entries: [], next: undefined }),
+		},
 		model: { list: async () => models },
 		event: {
-			subscribe: ({ signal }: { signal: AbortSignal }) => {
-				subscription = signal;
-				return (async function* () {
-					while (true) {
-						const update = Promise.withResolvers<void>();
-						modelUpdated = update.resolve;
-						signal.addEventListener("abort", () => update.resolve(), { once: true });
-						// The plugin is back for the next event, so it has handled the previous one.
-						nextPulled?.();
-						await update.promise;
-						if (signal.aborted) return;
-						yield { type: "model.updated" };
+			subscribe: ({ signal }: { signal: AbortSignal }) =>
+				(async function* () {
+					subscription = signal;
+					subscribed.resolve();
+					while (!signal.aborted) {
+						const next = queue.shift();
+						if (!next) {
+							await new Promise<void>((resolve) => {
+								wake = resolve;
+								signal.addEventListener("abort", () => resolve(), { once: true });
+							});
+							continue;
+						}
+						if (next.error) {
+							next.done.resolve();
+							throw next.error;
+						}
+						try {
+							yield next.event;
+						} finally {
+							next.done.resolve();
+						}
 					}
-				})();
-			},
+				})(),
 		},
 		session: {
-			hook: async (name: string, callback: (event: ContextEvent) => Promise<void>) => {
-				expect(name).toBe("context");
-				hook = callback;
-				return { dispose: async () => void calls.push("dispose hook") };
+			hook: async (name: string, callback: (event: any) => Promise<void>) => {
+				if (name === "context") hook = callback as (event: ContextEvent) => Promise<void>;
+				hooks.set(name, callback);
+				return { dispose: async () => void calls.push(`dispose ${name}`) };
 			},
 			context: async ({ sessionID }: { sessionID: string }) => {
 				if (options.contextFails) throw new Error("unavailable");
 				return stored[sessionID] ?? [];
 			},
-			instructions: { entry: { put: async (input: unknown) => void calls.push(["put", input]) } },
-			compact: async (input: unknown) => {
+			instructions: {
+				entry: {
+					put: async (input: unknown) => void calls.push(["put", input]),
+					remove: async (input: unknown) => void calls.push(["remove", input]),
+				},
+			},
+			compact: async (input: { sessionID: string; id?: string; delivery?: string }) => {
 				calls.push(["compact", input]);
-				return { id: "inbox-1" };
+				if (compactErrors.length) throw compactErrors.shift();
+				return { id: input.id ?? "inbox-1" };
+			},
+			synthetic: async (input: { sessionID: string; id?: string; text: string; description?: string; delivery?: string }) => {
+				calls.push(["synthetic", input]);
+				options.fleetReceiver?.receive({ kind: "opencode.session.synthetic", payload: input });
+				if (syntheticErrors.length) throw syntheticErrors.shift();
+				return { id: input.id ?? "synthetic-1" };
 			},
 		},
 		tool: {
@@ -69,32 +113,50 @@ async function start(stored: Record<string, StoredMessage[]> = {}, options: { co
 	};
 	const cleanup = await plugin.setup(ctx as unknown as Plugin.Context);
 	if (!hook || !cleanup) throw new Error("plugin did not register its hook and cleanup");
+	await subscribed.promise;
 	const contextHook = hook;
 
 	return {
 		calls,
-		/** Runs the context hook for one model request and returns the line it added. */
+		hooks,
+		storage,
+		toolNames: () => [...tools.keys()],
 		async request(sessionID: string) {
 			const event: ContextEvent = { sessionID, model, system: [], messages: [] };
 			await contextHook(event);
-			expect(event.system).toHaveLength(1);
-			return event.system[0].text;
+			expect(event.system.length).toBeGreaterThan(0);
+			return event.system.map((part) => part.text).join("\n");
 		},
 		async tool(name: string, sessionID: string, input: unknown = {}) {
 			const tool = tools.get(name);
 			if (!tool) throw new Error(`tool ${name} is not registered`);
 			return (await tool.execute(input, { sessionID })).content;
 		},
-		/** Emits model.updated and returns once the plugin has handled it. */
 		async updateModels(next: ModelList) {
 			models = next;
-			const handled = Promise.withResolvers<void>();
-			nextPulled = handled.resolve;
-			modelUpdated?.();
-			await handled.promise;
+			await this.emit({ type: "model.updated" });
 		},
-		cleanup,
+		async emit(event: unknown) {
+			const done = Promise.withResolvers<void>();
+			queue.push({ event, done });
+			wake();
+			await done.promise;
+		},
+		async idle(sessionID: string, background: unknown[] = []) {
+			const idle = hooks.get("experimental.idle");
+			if (idle) await idle({ sessionID, background });
+		},
+		setStored(sessionID: string, messages: StoredMessage[]) {
+			stored[sessionID] = messages;
+		},
+		failEvents() {
+			const done = Promise.withResolvers<void>();
+			queue.push({ error: new Error("event stream lost"), done });
+			wake();
+			return done.promise.then(() => options.auto ? eventFailureSeen.promise : undefined);
+		},
 		subscription: () => subscription,
+		cleanup,
 	};
 }
 
@@ -104,6 +166,7 @@ const tokens = (input: number, output: number, reasoning: number, read: number, 
 	reasoning,
 	cache: { read, write },
 });
+
 
 test("строка запроса считает последний измеренный ответ и окно модели", async () => {
 	const created = Date.now() - 65_000;
@@ -151,7 +214,7 @@ test("без сохранённого контекста числа не уга�
 	const host = await start({}, { contextFails: true });
 	const line = await host.request("s1");
 	expect(line).toContain("session 0s | tokens unknown | window unknown");
-	expect(line).not.toContain("compact");
+	expect(line).not.toContain("call compact");
 });
 
 test("context_usage отчитывается по своей сессии и считает запросы", async () => {
@@ -161,8 +224,8 @@ test("context_usage отчитывается по своей сессии и с�
 	await host.request("s1");
 	await host.request("s2");
 
-	expect(await host.tool("context_usage", "s1")).toMatch(/9000 left of 10000 \| 10% used \| requests 2$/);
-	expect(await host.tool("context_usage", "s2")).toMatch(/tokens unknown \| window unknown \| requests 1$/);
+	expect(await host.tool("context_usage", "s1")).toMatch(/9000 left of 10000 \| 10% used \| requests 2 \| auto-compact off$/);
+	expect(await host.tool("context_usage", "s2")).toMatch(/tokens unknown \| window unknown \| requests 1 \| auto-compact off$/);
 	expect(await host.tool("context_usage", "s3")).toStartWith("Context usage unknown");
 });
 
@@ -171,12 +234,12 @@ test("compact сохраняет checkpoint до запроса сжатия и 
 	await host.request("s1");
 
 	const result = await host.tool("compact", "s1", { summary: "  Цель и состояние  " });
-	expect(result).toStartWith("Compaction admitted (inbox-1).");
+	expect(result).toStartWith("Compaction queued (msg_compactauto_s1_g0_a1, manual).");
 	expect(host.calls).toEqual([
 		["put", { sessionID: "s1", key: "checkpoint", value: "Цель и состояние" }],
-		["compact", { sessionID: "s1" }],
+		["compact", { sessionID: "s1", id: compactID("s1", 0, 1), delivery: "queue" }],
 	]);
-	expect(await host.tool("context_usage", "s1")).toEndWith("requests 0");
+	expect(await host.tool("context_usage", "s1")).toContain("requests 0 | compact pending");
 });
 
 test("compact без summary не трогает сессию", async () => {
@@ -193,5 +256,786 @@ test("окно обновляется по model.updated, cleanup снимает
 
 	await host.cleanup();
 	expect(host.subscription()?.aborted).toBe(true);
-	expect(host.calls).toEqual(["dispose hook", "dispose tools"]);
+	expect(host.calls).toEqual(["dispose context", "dispose tools"]);
+});
+
+
+const measured = (used: number, created = Date.now()): StoredMessage => ({
+	type: "assistant",
+	time: { created },
+	tokens: tokens(used, 0, 0, 0),
+});
+
+test("idle auto-compact queues once at threshold, but skips background and unknown usage", async () => {
+	const host = await start({
+		threshold: [measured(5500)],
+		low: [measured(5499)],
+	}, { auto: true });
+	await host.request("threshold");
+	await host.request("low");
+	await host.request("unknown");
+
+	await host.idle("threshold");
+	await host.idle("threshold");
+	await host.idle("low");
+	await host.idle("threshold", [{ id: "shell-1" }]);
+	await host.idle("unknown");
+
+	const compactions = host.calls.filter((call) => Array.isArray(call) && call[0] === "compact");
+	expect(compactions).toEqual([["compact", {
+		sessionID: "threshold",
+		id: compactID("threshold", 0, 1),
+		delivery: "queue",
+	}]]);
+	expect(await host.tool("context_usage", "threshold")).toContain("compact pending");
+	await host.cleanup();
+});
+
+test("idle waits only for shell or codemode owned by this session", async () => {
+	const host = await start({ session: [measured(6000)] }, { auto: true });
+	await host.request("session");
+	await host.idle("session", [{ kind: "shell", sessionID: "session", shellID: "own-shell", command: "sleep" }]);
+	await host.idle("session", [{ kind: "codemode", sessionID: "session", jobID: "own-codemode" }]);
+	expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toEqual([]);
+
+	await host.idle("session", [
+		{ kind: "shell", sessionID: "child-session", shellID: "child-shell", command: "sleep" },
+		{ kind: "codemode", sessionID: "child-session", jobID: "child-codemode" },
+		{ kind: "subagent", sessionID: "session", childSessionID: "child-session", agent: "explore", description: "child" },
+	]);
+	expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toEqual([[
+		"compact",
+		{ sessionID: "session", id: compactID("session", 0, 1), delivery: "queue" },
+	]]);
+	await host.cleanup();
+});
+
+test("a pending compaction ID survives plugin reload and prevents duplicate enqueue", async () => {
+	const storage = new Map<string, string>();
+	const input = { session: [measured(6000)] };
+	const first = await start(input, { auto: true, storage });
+	await first.request("session");
+	await first.idle("session");
+	const firstCompactions = first.calls.filter((call) => Array.isArray(call) && call[0] === "compact");
+	expect(firstCompactions).toEqual([["compact", {
+		sessionID: "session",
+		id: compactID("session", 0, 1),
+		delivery: "queue",
+	}]]);
+	await first.cleanup();
+
+	const restarted = await start(input, { auto: true, storage });
+	await restarted.request("session");
+	await restarted.idle("session");
+	expect(restarted.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toEqual([]);
+	expect(await restarted.tool("context_usage", "session")).toContain("compact pending");
+	await restarted.cleanup();
+});
+
+test("an unmatched compaction end cannot clear a pending request or reset its generation", async () => {
+	const host = await start({ session: [measured(6000)] }, { auto: true });
+	await host.request("session");
+	await host.idle("session");
+	const id = compactID("session", 0, 1);
+	await host.emit({
+		id: "evt-orphan-end",
+		created: Date.now(),
+		type: "session.compaction.ended",
+		data: { sessionID: "session", reason: "auto", text: "unmatched" },
+	});
+	const state = JSON.parse(host.storage.get("compact-auto:v1:session") ?? "{}");
+	expect(state.generation).toBe(0);
+	expect(state.pendingID).toBe(id);
+	expect(state.status).toBe("disabled");
+	expect(await host.tool("context_usage", "session")).toContain("compact pending");
+	await host.cleanup();
+});
+
+test("compaction end must follow and match the active request before establishing a baseline", async () => {
+	const host = await start({ session: [measured(6000)] }, { auto: true });
+	await host.request("session");
+	await host.idle("session");
+	const id = compactID("session", 0, 1);
+	const startedAt = Date.now();
+	await host.emit({
+		id: "evt-matched-start",
+		created: startedAt,
+		type: "session.compaction.started",
+		data: { sessionID: "session", reason: "auto", inputID: id },
+	});
+	await host.emit({
+		id: "evt-end-before-start",
+		created: startedAt - 1,
+		type: "session.compaction.ended",
+		data: { sessionID: "session", reason: "auto", text: "out of order" },
+	});
+	await host.emit({
+		id: "evt-end-wrong-reason",
+		created: startedAt + 1,
+		type: "session.compaction.ended",
+		data: { sessionID: "session", reason: "manual", text: "different request" },
+	});
+
+	let state = JSON.parse(host.storage.get("compact-auto:v1:session") ?? "{}");
+	expect(state.generation).toBe(0);
+	expect(state.pendingID).toBe(id);
+	expect(state.activeEventID).toBe("evt-matched-start");
+
+	const endedAt = startedAt + 2;
+	host.setStored("session", [
+		{ type: "compaction", status: "completed", time: { created: endedAt } },
+		measured(20_000, endedAt + 1),
+	]);
+	await host.emit({
+		id: "evt-matched-end",
+		created: endedAt,
+		type: "session.compaction.ended",
+		data: { sessionID: "session", reason: "auto", text: "completed" },
+	});
+	state = JSON.parse(host.storage.get("compact-auto:v1:session") ?? "{}");
+	expect(state.generation).toBe(1);
+	expect(state.baselinePending).toBe(true);
+	await host.request("session");
+	state = JSON.parse(host.storage.get("compact-auto:v1:session") ?? "{}");
+	expect(state.baseline).toBe(20_000);
+	expect(state.baselinePending).toBe(false);
+	await host.cleanup();
+});
+
+test("completed compaction establishes a new measured baseline before idle threshold", async () => {
+	const host = await start({ session: [measured(6000)] }, { auto: true });
+	await host.request("session");
+	await host.idle("session");
+	const id = compactID("session", 0, 1);
+	const startedAt = Date.now();
+	await host.emit({
+		id: "evt-start",
+		created: startedAt,
+		type: "session.compaction.started",
+		data: { sessionID: "session", reason: "auto", inputID: id },
+	});
+	await host.emit({
+		id: "evt-end",
+		created: startedAt + 1,
+		type: "session.compaction.ended",
+		data: { sessionID: "session", reason: "auto", text: "summary" },
+	});
+
+	host.setStored("session", [
+		{ type: "compaction", status: "completed", time: { created: startedAt + 1 } },
+		measured(3500, startedAt + 2),
+	]);
+	await host.request("session");
+	await host.idle("session");
+	expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toHaveLength(1);
+
+	host.setStored("session", [
+		{ type: "compaction", status: "completed", time: { created: startedAt + 1 } },
+		measured(6500, startedAt + 3),
+	]);
+	await host.request("session");
+	await host.idle("session");
+	expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toEqual([
+		["compact", { sessionID: "session", id, delivery: "queue" }],
+		["compact", { sessionID: "session", id: compactID("session", 1, 1), delivery: "queue" }],
+	]);
+	await host.cleanup();
+});
+
+test("HTTP 409 is not acceptance; retry waits for 5% usage growth", async () => {
+	const host = await start({ session: [measured(6000)] }, {
+		auto: true,
+		compactErrors: [{ status: 409 }],
+	});
+	await host.request("session");
+	await host.idle("session");
+	expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toHaveLength(1);
+	expect(await host.tool("context_usage", "session")).toContain("auto-compact cooldown");
+	await host.idle("session");
+	expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toHaveLength(1);
+
+	host.setStored("session", [measured(6499)]);
+	await host.request("session");
+	await host.idle("session");
+	expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toHaveLength(1);
+	host.setStored("session", [measured(6500)]);
+	await host.request("session");
+	await host.idle("session");
+	expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toHaveLength(2);
+	await host.cleanup();
+});
+
+test("three failed attempts disable auto but leave manual compact available", async () => {
+	const host = await start({ session: [measured(5500)] }, {
+		auto: true,
+		compactErrors: [new Error("offline"), new Error("offline"), new Error("offline")],
+	});
+	await host.request("session");
+	await host.idle("session");
+	for (const used of [6000, 6500]) {
+		host.setStored("session", [measured(used)]);
+		await host.request("session");
+		await host.idle("session");
+	}
+	expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toHaveLength(3);
+	expect(await host.tool("context_usage", "session")).toContain("auto-compact disabled");
+	await host.idle("session");
+	expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toHaveLength(3);
+
+	const result = await host.tool("compact", "session", { summary: "Manual checkpoint" });
+	expect(result).toStartWith("Compaction queued");
+	expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toHaveLength(4);
+	expect(host.calls).toContainEqual(["put", {
+		sessionID: "session",
+		key: "checkpoint",
+		value: "Manual checkpoint",
+	}]);
+	await host.cleanup();
+});
+
+test("manual and idle compaction serialize in either invocation order", async () => {
+	for (const manualFirst of [true, false]) {
+		const host = await start({ session: [measured(6000)] }, { auto: true });
+		await host.request("session");
+		let manualResult = "";
+		if (manualFirst) {
+			const manual = host.tool("compact", "session", { summary: "Manual wins" });
+			const idle = host.idle("session");
+			manualResult = await manual;
+			await idle;
+			expect(manualResult).toContain("manual");
+		} else {
+			const idle = host.idle("session");
+			const manual = host.tool("compact", "session", { summary: "Idle wins" });
+			manualResult = await manual;
+			await idle;
+			expect(manualResult).toContain("already pending or running");
+		}
+		expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toHaveLength(1);
+		await host.cleanup();
+	}
+});
+
+test("manual and deferred stage compact serialize in either invocation order", async () => {
+	for (const stageFirst of [true, false]) {
+		const host = await start({ session: [measured(100_000)] }, { auto: true });
+		await host.updateModels({ data: [{ ...model, limit: { context: 200_000 } }] });
+		await host.request("session");
+		host.setStored("session", [measured(130_000)]);
+		await host.request("session");
+		if (stageFirst) {
+			await host.tool("compact_stage", "session", { summary: "Stage checkpoint" });
+			expect(await host.tool("compact", "session", { summary: "Manual takes priority" })).toContain("manual");
+		} else {
+			expect(await host.tool("compact", "session", { summary: "Manual first" })).toContain("manual");
+			expect(await host.tool("compact_stage", "session", { summary: "Stage waits" })).toContain("already pending or running");
+		}
+		await host.idle("session");
+		expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toHaveLength(1);
+		expect(host.calls).not.toContainEqual(["put", {
+			sessionID: "session",
+			key: "compact-auto-stage",
+			value: "Stage transition checkpoint: Stage checkpoint",
+		}]);
+		await host.cleanup();
+	}
+});
+
+test("manual compact cannot overlap native compaction and is available after it ends", async () => {
+	const host = await start({ session: [measured(6000)] }, { auto: true });
+	await host.request("session");
+	await host.emit({
+		id: "evt-native-start",
+		created: Date.now(),
+		type: "session.compaction.started",
+		data: { sessionID: "session", reason: "auto", inputID: "native-compaction" },
+	});
+	expect(await host.tool("compact", "session", { summary: "Wait for native" })).toContain("pending or running");
+	expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toEqual([]);
+	await host.emit({
+		id: "evt-native-end",
+		created: Date.now() + 1,
+		type: "session.compaction.ended",
+		data: { sessionID: "session", reason: "auto", text: "native summary" },
+	});
+	expect(await host.tool("compact", "session", { summary: "Manual after native" })).toContain("manual");
+	expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toHaveLength(1);
+	await host.cleanup();
+});
+
+test("manual, idle and stage share a guard with native compaction in either order", async () => {
+	for (const nativeFirst of [true, false]) {
+		const host = await start({ session: [measured(6000)] }, { auto: true });
+		await host.request("session");
+		let nativeStart = Date.now();
+		if (!nativeFirst) await host.idle("session");
+		const ownID = compactID("session", 0, 1);
+		await host.emit({
+			id: `evt-native-start-${nativeFirst}`,
+			created: nativeStart,
+			type: "session.compaction.started",
+			data: { sessionID: "session", reason: "auto", inputID: nativeFirst ? "native-request" : "native-request-after-queue" },
+		});
+		await host.idle("session");
+		expect(await host.tool("compact_stage", "session", { summary: "Stage while native compaction runs" })).toContain("already pending or running");
+		const duringNative = await host.tool("compact", "session", { summary: "Manual while native compaction runs" });
+		expect(duringNative).toContain("pending or running");
+		expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toHaveLength(nativeFirst ? 0 : 1);
+
+		const endedAt = Date.now() + 1000;
+		host.setStored("session", [{ type: "compaction", status: "completed", time: { created: endedAt } }]);
+		await host.emit({
+			id: `evt-native-end-${nativeFirst}`,
+			created: endedAt,
+			type: "session.compaction.ended",
+			data: { sessionID: "session", reason: "auto", text: "native completion" },
+		});
+		const afterNative = await host.tool("compact", "session", { summary: "Manual after native compaction" });
+		if (nativeFirst) {
+			expect(afterNative).toStartWith("Compaction queued");
+			expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toHaveLength(1);
+		} else {
+			expect(afterNative).toContain("attached to existing compaction");
+			expect(afterNative).toContain(ownID);
+			expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toHaveLength(1);
+		}
+		await host.cleanup();
+	}
+});
+
+test("short research over large initial context does not stage-compact", async () => {
+	const host = await start({ session: [measured(150_000)] }, { auto: true });
+	await host.updateModels({ data: [{ ...model, limit: { context: 200_000 } }] });
+	await host.request("session");
+	const result = await host.tool("compact_stage", "session", { summary: "Short research; implementation next." });
+	expect(result).toContain("growth 0");
+	expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toEqual([]);
+	await host.cleanup();
+});
+
+test("large context without an explicit stage transition does not stage-compact", async () => {
+	const host = await start({ session: [measured(100_000)] }, { auto: true });
+	await host.updateModels({ data: [{ ...model, limit: { context: 200_000 } }] });
+	await host.request("session");
+	host.setStored("session", [measured(105_000)]);
+	await host.request("session");
+	await host.idle("session");
+	expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toEqual([]);
+	await host.cleanup();
+});
+
+test("a completed external compaction discards a deferred stage signal", async () => {
+	const host = await start({ session: [measured(100_000)] }, { auto: true });
+	await host.updateModels({ data: [{ ...model, limit: { context: 200_000 } }] });
+	await host.request("session");
+	host.setStored("session", [measured(130_000)]);
+	await host.request("session");
+	expect(await host.tool("compact_stage", "session", { summary: "Research complete; implementation next." })).toContain("deferred until the session is idle");
+
+	const startedAt = Date.now();
+	await host.emit({
+		id: "evt-external-stage-start",
+		created: startedAt,
+		type: "session.compaction.started",
+		data: { sessionID: "session", reason: "auto", inputID: "external-compaction" },
+	});
+	await host.emit({
+		id: "evt-external-stage-end",
+		created: startedAt + 1,
+		type: "session.compaction.ended",
+		data: { sessionID: "session", reason: "auto", text: "external summary" },
+	});
+	host.setStored("session", [
+		{ type: "compaction", status: "completed", time: { created: startedAt + 1 } },
+		measured(20_000, startedAt + 2),
+	]);
+	await host.idle("session");
+	host.setStored("session", [
+		{ type: "compaction", status: "completed", time: { created: startedAt + 1 } },
+		measured(60_000, startedAt + 3),
+	]);
+	await host.idle("session");
+	expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toEqual([]);
+	await host.cleanup();
+});
+
+test("long research defers stage compaction until idle, then carries one checkpoint forward", async () => {
+	const fleetReceiver = new IsolatedFleetReceiverSimulator();
+	fleetReceiver.receive({ kind: "fleet.task.assignment", taskID: "fleet-task-test", sessionID: "session", prompt: "Begin implementation." });
+	const host = await start({ session: [measured(100_000)] }, { auto: true, fleetReceiver });
+	await host.updateModels({ data: [{ ...model, limit: { context: 200_000 } }] });
+	await host.request("session");
+	host.setStored("session", [measured(130_000)]);
+	await host.request("session");
+
+	const summary = "Research findings; implementation next.";
+	const stageResult = await host.tool("compact_stage", "session", { summary });
+	expect(stageResult).toContain("deferred until the session is idle");
+	expect(stageResult).toContain("measured 130000/200000 tokens (minimum 60000 tokens used), growth 30000; minimum growth 30000 tokens");
+	expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toEqual([]);
+	await host.idle("session");
+	expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toEqual([["compact", {
+		sessionID: "session",
+		id: compactID("session", 0, 1),
+		delivery: "queue",
+	}]]);
+	expect(host.calls).toContainEqual(["put", {
+		sessionID: "session",
+		key: "compact-auto-stage",
+		value: `Stage transition checkpoint: ${summary}`,
+	}]);
+	expect(host.calls).not.toContainEqual(["put", {
+		sessionID: "session",
+		key: "checkpoint",
+		value: summary,
+	}]);
+
+	const duplicate = await host.tool("compact_stage", "session", { summary: "duplicate" });
+	expect(duplicate).toContain("already pending");
+	await host.emit({
+		id: "evt-stage-start",
+		created: Date.now(),
+		type: "session.compaction.started",
+		data: { sessionID: "session", reason: "auto", inputID: compactID("session", 0, 1) },
+	});
+	await host.emit({
+		id: "evt-stage-end",
+		created: Date.now() + 1,
+		type: "session.compaction.ended",
+		data: { sessionID: "session", reason: "auto", text: "summary" },
+	});
+	expect(host.calls).toContainEqual(["remove", {
+		sessionID: "session",
+		key: "compact-auto-stage",
+	}]);
+	expect(host.calls).toContainEqual(["synthetic", {
+		sessionID: "session",
+		id: stageContinuationID("session", 1),
+		text: "Continue the same task from the completed stage checkpoint. Do not wait for another user prompt.",
+		description: "Resume after stage compaction",
+		delivery: "steer",
+	}]);
+	expect(fleetReceiver.assignments).toEqual([{
+		taskID: "fleet-task-test",
+		sessionID: "session",
+		prompt: "Begin implementation.",
+	}]);
+	expect(fleetReceiver.received).toContainEqual({
+		kind: "opencode.session.synthetic",
+		payload: {
+			sessionID: "session",
+			id: stageContinuationID("session", 1),
+			text: "Continue the same task from the completed stage checkpoint. Do not wait for another user prompt.",
+			description: "Resume after stage compaction",
+			delivery: "steer",
+		},
+	});
+	expect(JSON.stringify(fleetReceiver.received.at(-1))).not.toContain(summary);
+	expect(fleetReceiver.assignments.map((event) => event.taskID)).toEqual(["fleet-task-test"]);
+
+	host.setStored("session", [
+		{ type: "compaction", status: "completed", time: { created: Date.now() } },
+		measured(2000, Date.now() + 2),
+	]);
+	expect(await host.request("session")).toContain(`Stage checkpoint from the completed compaction: ${summary}`);
+	expect(await host.request("session")).not.toContain(`Stage checkpoint from the completed compaction: ${summary}`);
+	await host.cleanup();
+});
+
+test("external compaction clears a deferred stage signal", async () => {
+	const host = await start({ session: [measured(100_000)] }, { auto: true });
+	await host.updateModels({ data: [{ ...model, limit: { context: 200_000 } }] });
+	await host.request("session");
+	host.setStored("session", [measured(130_000)]);
+	await host.request("session");
+	expect(await host.tool("compact_stage", "session", { summary: "Research done; implementation next." })).toContain("deferred until the session is idle");
+
+	await host.emit({
+		id: "evt-external-start",
+		created: Date.now(),
+		type: "session.compaction.started",
+		data: { sessionID: "session", reason: "auto", inputID: "external-compaction" },
+	});
+	await host.emit({
+		id: "evt-external-end",
+		created: Date.now() + 1,
+		type: "session.compaction.ended",
+		data: { sessionID: "session", reason: "auto", text: "external summary" },
+	});
+	const completedAt = Date.now();
+	host.setStored("session", [
+		{ type: "compaction", status: "completed", time: { created: completedAt } },
+		measured(20_000, completedAt + 1),
+	]);
+	await host.idle("session");
+	host.setStored("session", [
+		{ type: "compaction", status: "completed", time: { created: completedAt } },
+		measured(60_000, completedAt + 2),
+	]);
+	await host.idle("session");
+	expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toEqual([]);
+	await host.cleanup();
+});
+
+test("failed synthetic continuation disables auto but leaves manual compact available", async () => {
+	const host = await start({ session: [measured(100_000)] }, {
+		auto: true,
+		syntheticErrors: [new Error("offline")],
+	});
+	await host.updateModels({ data: [{ ...model, limit: { context: 200_000 } }] });
+	await host.request("session");
+	host.setStored("session", [measured(130_000)]);
+	await host.request("session");
+	await host.tool("compact_stage", "session", { summary: "Stage checkpoint" });
+	await host.idle("session");
+	await host.emit({
+		id: "evt-resume-start",
+		created: Date.now(),
+		type: "session.compaction.started",
+		data: { sessionID: "session", reason: "auto", inputID: compactID("session", 0, 1) },
+	});
+	await host.emit({
+		id: "evt-resume-end",
+		created: Date.now() + 1,
+		type: "session.compaction.ended",
+		data: { sessionID: "session", reason: "auto", text: "summary" },
+	});
+	expect(await host.tool("context_usage", "session")).toContain("automatic compaction is disabled");
+	expect(await host.tool("compact", "session", { summary: "Manual recovery" })).toStartWith("Compaction queued");
+	await host.cleanup();
+});
+
+test("event loss disables auto-compact without disabling the manual tool", async () => {
+	const host = await start({ session: [measured(6000)] }, { auto: true });
+	await host.request("session");
+	await host.emit({
+		type: "session.compaction.started",
+		data: { sessionID: "session", reason: "auto", inputID: compactID("session", 0, 1) },
+	});
+	expect(await host.tool("context_usage", "session")).toContain("auto-compact disabled");
+	await host.idle("session");
+	expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toHaveLength(0);
+	expect(await host.tool("compact", "session", { summary: "Still available" })).toStartWith("Compaction queued");
+	await host.cleanup();
+});
+
+test("manual checkpoint adopts a pending auto compaction after event loss and the next manual can follow completion", async () => {
+	const host = await start({ session: [measured(6000)] }, { auto: true });
+	await host.request("session");
+	await host.idle("session");
+	await host.failEvents();
+
+	const firstManual = await host.tool("compact", "session", { summary: "Manual checkpoint one" });
+	expect(firstManual).toContain("attached to existing compaction");
+	expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toHaveLength(1);
+	const firstState = JSON.parse(host.storage.get("compact-auto:v1:session") ?? "{}");
+	const completedAt = Math.max(Date.now(), firstState.pendingAt + 1);
+	host.setStored("session", [
+		{ type: "compaction", status: "completed", time: { created: completedAt } },
+		measured(1000, completedAt + 1),
+	]);
+	const secondManual = await host.tool("compact", "session", { summary: "Manual checkpoint two" });
+	expect(secondManual).toStartWith("Compaction queued (msg_compactauto_session_g1_a1, manual)");
+	expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toEqual([
+		["compact", { sessionID: "session", id: compactID("session", 0, 1), delivery: "queue" }],
+		["compact", { sessionID: "session", id: compactID("session", 1, 1), delivery: "queue" }],
+	]);
+	await host.cleanup();
+});
+
+test("manual fallback can recover an activeEventID after its compaction completes without events", async () => {
+	const host = await start({ session: [measured(6000)] }, { auto: true });
+	await host.request("session");
+	const firstManual = await host.tool("compact", "session", { summary: "First manual" });
+	expect(firstManual).toStartWith("Compaction queued");
+	const id = compactID("session", 0, 1);
+	const startedAt = Date.now();
+	await host.emit({
+		id: "evt-manual-start",
+		created: startedAt,
+		type: "session.compaction.started",
+		data: { sessionID: "session", reason: "manual", inputID: id },
+	});
+	await host.failEvents();
+	host.setStored("session", [{ type: "compaction", status: "running", time: { created: startedAt + 1 } }]);
+	expect(await host.tool("compact", "session", { summary: "Too early" })).toContain("still pending or running");
+	const completedAt = startedAt + 2;
+	host.setStored("session", [{ type: "compaction", status: "completed", time: { created: completedAt } }]);
+	expect(await host.tool("compact", "session", { summary: "Second manual" })).toStartWith("Compaction queued (msg_compactauto_session_g1_a1, manual)");
+	expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toHaveLength(2);
+	await host.cleanup();
+});
+
+test("manual recovers native compaction completion from history after event loss with auto off or on", async () => {
+	for (const auto of [false, true]) {
+		const host = await start({ session: [measured(6000)] }, { auto });
+		await host.request("session");
+		const startedAt = Date.now();
+		await host.emit({
+			id: `evt-native-manual-recovery-start-${auto}`,
+			created: startedAt,
+			type: "session.compaction.started",
+			data: { sessionID: "session", reason: "manual" },
+		});
+		await host.failEvents();
+
+		host.setStored("session", [{
+			type: "compaction",
+			status: "running",
+			reason: "manual",
+			time: { created: startedAt + 1 },
+		}]);
+		expect(await host.tool("compact", "session", { summary: "Still running" })).toContain("still pending or running");
+		expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toEqual([]);
+		expect(JSON.parse(host.storage.get("compact-auto:v1:session") ?? "{}").activeEventID).toBe(`evt-native-manual-recovery-start-${auto}`);
+
+		const completedAt = startedAt + 2;
+		host.setStored("session", [{
+			type: "compaction",
+			status: "completed",
+			reason: "manual",
+			time: { created: completedAt },
+		}]);
+		expect(await host.tool("compact", "session", { summary: "Manual after native completion" })).toStartWith("Compaction queued");
+		expect(JSON.parse(host.storage.get("compact-auto:v1:session") ?? "{}").activeEventID).toBeUndefined();
+		expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toHaveLength(1);
+		await host.cleanup();
+	}
+});
+
+test("manual native recovery does not clear a conflicting compaction history entry", async () => {
+	const host = await start({ session: [measured(6000)] }, { auto: false });
+	await host.request("session");
+	const startedAt = Date.now();
+	await host.emit({
+		id: "evt-native-conflict-start",
+		created: startedAt,
+		type: "session.compaction.started",
+		data: { sessionID: "session", reason: "manual" },
+	});
+	await host.failEvents();
+	host.setStored("session", [{
+		type: "compaction",
+		status: "completed",
+		reason: "auto",
+		time: { created: startedAt + 1 },
+	}]);
+	expect(await host.tool("compact", "session", { summary: "Do not overlap another operation" })).toContain("still pending or running");
+	expect(JSON.parse(host.storage.get("compact-auto:v1:session") ?? "{}").activeEventID).toBe("evt-native-conflict-start");
+	expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toEqual([]);
+	await host.cleanup();
+});
+
+test("two consecutive manual compactions work after event-stream loss", async () => {
+	const host = await start({ session: [measured(6000)] }, { auto: true });
+	await host.request("session");
+	await host.failEvents();
+	expect(await host.tool("compact", "session", { summary: "Manual after loss one" })).toStartWith("Compaction queued (msg_compactauto_session_g0_a1, manual)");
+	const firstState = JSON.parse(host.storage.get("compact-auto:v1:session") ?? "{}");
+	const completedAt = Math.max(Date.now(), firstState.pendingAt + 1);
+	host.setStored("session", [{ type: "compaction", status: "completed", time: { created: completedAt } }]);
+	expect(await host.tool("compact", "session", { summary: "Manual after loss two" })).toStartWith("Compaction queued (msg_compactauto_session_g1_a1, manual)");
+	expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toHaveLength(2);
+	await host.cleanup();
+});
+
+test("manual compact proceeds when state storage fails and can be repeated after completion", async () => {
+	const host = await start({ session: [measured(6000)] }, { auto: true, storageSetFails: true });
+	await host.request("session");
+	expect(await host.tool("compact", "session", { summary: "Storage fallback one" })).toStartWith("Compaction queued");
+	const state = host.storage.get("compact-auto:v1:session");
+	expect(state).toBeUndefined();
+	const completedAt = Date.now() + 2;
+	host.setStored("session", [
+		{ type: "compaction", status: "completed", time: { created: completedAt } },
+		measured(1000, completedAt + 1),
+	]);
+	expect(await host.tool("compact", "session", { summary: "Storage fallback two" })).toStartWith("Compaction queued (msg_compactauto_session_g1_a1, manual)");
+	expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toHaveLength(2);
+	await host.cleanup();
+});
+
+test("manual compaction can run twice after event loss while automatic compaction is off", async () => {
+	const host = await start({ session: [measured(6000)] }, { auto: false });
+	const first = await host.tool("compact", "session", { summary: "Manual after lost events one" });
+	expect(first).toStartWith("Compaction queued (msg_compactauto_session_g0_a1, manual)");
+	const completedAt = Date.now() + 1;
+	host.setStored("session", [{ type: "compaction", status: "completed", time: { created: completedAt } }]);
+	await host.failEvents();
+	const second = await host.tool("compact", "session", { summary: "Manual after lost events two" });
+	expect(second).toStartWith("Compaction queued (msg_compactauto_session_g1_a1, manual)");
+	expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toEqual([
+		["compact", { sessionID: "session", id: compactID("session", 0, 1), delivery: "queue" }],
+		["compact", { sessionID: "session", id: compactID("session", 1, 1), delivery: "queue" }],
+	]);
+	await host.cleanup();
+});
+
+test("failed compaction without inputID clears only an unambiguous active native request", async () => {
+	const host = await start({ session: [measured(6000)] }, { auto: true });
+	await host.request("session");
+	const startedAt = Date.now();
+	await host.emit({
+		id: "evt-native-no-input-start",
+		created: startedAt,
+		type: "session.compaction.started",
+		data: { sessionID: "session", reason: "manual" },
+	});
+	let state = JSON.parse(host.storage.get("compact-auto:v1:session") ?? "{}");
+	expect(state.activeEventID).toBe("evt-native-no-input-start");
+	await host.emit({
+		id: "evt-native-no-input-failed",
+		created: startedAt + 1,
+		type: "session.compaction.failed",
+		data: { sessionID: "session", reason: "manual", error: { name: "Error", message: "native failed" } },
+	});
+	state = JSON.parse(host.storage.get("compact-auto:v1:session") ?? "{}");
+	expect(state.activeEventID).toBeUndefined();
+	expect(state.activeID).toBeUndefined();
+	expect(await host.tool("compact", "session", { summary: "Manual after native failure" })).toStartWith("Compaction queued");
+	await host.cleanup();
+
+	const pending = await start({ session: [measured(6000)] }, { auto: true });
+	await pending.request("session");
+	await pending.idle("session");
+	const pendingID = compactID("session", 0, 1);
+	await pending.emit({
+		id: "evt-native-overlap-no-input-start",
+		created: startedAt,
+		type: "session.compaction.started",
+		data: { sessionID: "session", reason: "auto" },
+	});
+	await pending.emit({
+		id: "evt-native-overlap-no-input-failed",
+		created: startedAt + 1,
+		type: "session.compaction.failed",
+		data: { sessionID: "session", reason: "auto", error: { name: "Error", message: "native failed" } },
+	});
+	state = JSON.parse(pending.storage.get("compact-auto:v1:session") ?? "{}");
+	expect(state.activeEventID).toBe("evt-native-overlap-no-input-start");
+	expect(state.pendingID).toBe(pendingID);
+	expect(await pending.tool("compact", "session", { summary: "Do not overlap native failure" })).toContain("different compaction is already pending or running");
+	expect(pending.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toHaveLength(1);
+	await pending.cleanup();
+});
+
+test("auto is off by default, enabled only by explicit option, and cleanup disposes hooks", async () => {
+	const defaultDisabled = await start({}, { omitAutoOption: true });
+	expect(defaultDisabled.hooks.has("experimental.idle")).toBe(false);
+	expect(defaultDisabled.toolNames()).not.toContain("compact_stage");
+	expect(defaultDisabled.toolNames()).toContain("compact");
+	await defaultDisabled.cleanup();
+
+	const disabled = await start();
+	expect(disabled.hooks.has("experimental.idle")).toBe(false);
+	expect(disabled.toolNames()).not.toContain("compact_stage");
+	await disabled.cleanup();
+
+	const enabled = await start({}, { auto: true });
+	expect(enabled.hooks.has("experimental.idle")).toBe(true);
+	expect(enabled.hooks.has("experimental.step")).toBe(false);
+	expect(await enabled.tool("compact_stage", "session", { summary: "" })).toBe("Stage compaction needs a non-empty summary.");
+	await enabled.cleanup();
+	expect(enabled.calls).toContain("dispose experimental.idle");
+	expect(enabled.subscription()?.aborted).toBe(true);
 });
