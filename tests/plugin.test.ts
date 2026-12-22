@@ -13,6 +13,7 @@ interface ContextEvent {
 }
 
 interface FakeTool {
+	options?: { codemode?: boolean };
 	execute(input: unknown, context: { sessionID: string }): Promise<{ content: string }>;
 }
 
@@ -25,6 +26,7 @@ async function start(
 ) {
 	let models: ModelList = { data: [{ ...model, limit: { context: 10_000 } }] };
 	let hook: ((event: ContextEvent) => Promise<void>) | undefined;
+	let lastMessages: unknown[] = [];
 	const hooks = new Map<string, (event: any) => Promise<void>>();
 	const tools = new Map<string, FakeTool>();
 	const calls: unknown[] = [];
@@ -121,9 +123,13 @@ async function start(
 		hooks,
 		storage,
 		toolNames: () => [...tools.keys()],
-		async request(sessionID: string) {
-			const event: ContextEvent = { sessionID, model, system: [], messages: [] };
+		toolOptions: (name: string) => tools.get(name)?.options,
+		messages: () => lastMessages,
+		reminders: () => calls.filter(call => Array.isArray(call) && call[0] === "synthetic" && call[1]?.description === "Context usage reminder"),
+		async request(sessionID: string, initialMessages: unknown[] = []) {
+			const event: ContextEvent = { sessionID, model, system: [], messages: [...initialMessages] };
 			await contextHook(event);
+			lastMessages = event.messages;
 			if (options.systemTelemetry !== false) expect(event.system.length).toBeGreaterThan(0);
 			return event.system.map((part) => part.text).join("\n");
 		},
@@ -331,6 +337,20 @@ test("a pending compaction ID survives plugin reload and prevents duplicate enqu
 	expect(restarted.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toEqual([]);
 	expect(await restarted.tool("context_usage", "session")).toContain("compact pending");
 	await restarted.cleanup();
+});
+
+test("completed external compaction with missed start re-arms the stage reminder", async () => {
+	const host = await start({ s: [measured(5500)] }, { auto: true, systemTelemetry: false });
+	const prefix = await host.request("s");
+	expect(host.reminders()).toHaveLength(1);
+	const created = Date.now();
+	host.setStored("s", [{ type: "compaction", status: "completed", reason: "auto", time: { created } }, measured(5600, created + 1)]);
+	await host.emit({ id: "end", created, type: "session.compaction.ended", data: { sessionID: "s", reason: "auto", text: "done" } });
+	expect(await host.request("s")).toBe(prefix);
+	expect(host.reminders()).toHaveLength(2);
+	await host.request("s");
+	expect(host.reminders()).toHaveLength(2);
+	await host.cleanup();
 });
 
 test("an unmatched compaction end cannot clear a pending request or reset its generation", async () => {
@@ -769,7 +789,8 @@ test("system stays unchanged after stage compaction and the checkpoint entry is 
 	const stageRemoval = ["remove", { sessionID: "session", key: "compact-auto-stage" }];
 	const first = await host.request("session");
 	expect(await host.request("session")).toBe(first);
-	expect(first).toBe("");
+	expect(first).toContain("after research or planning and before implementation");
+	expect(first).not.toContain("Newer checkpoint");
 	expect(host.calls).not.toContainEqual(stageRemoval);
 
 	expect(await host.tool("compact", "session", { summary: "Newer checkpoint" })).toStartWith("Compaction queued");
@@ -815,7 +836,7 @@ test("external compaction clears a deferred stage signal", async () => {
 test("failed synthetic continuation disables auto but leaves manual compact available", async () => {
 	const host = await start({ session: [measured(100_000)] }, {
 		auto: true,
-		syntheticErrors: [new Error("offline")],
+		syntheticErrors: [new Error("reminder offline"), new Error("continuation offline")],
 	});
 	await host.updateModels({ data: [{ ...model, limit: { context: 200_000 } }] });
 	await host.request("session");
@@ -1069,19 +1090,51 @@ test("auto is off by default, enabled only by explicit option, and cleanup dispo
 	const enabled = await start({}, { auto: true });
 	expect(enabled.hooks.has("experimental.idle")).toBe(true);
 	expect(enabled.hooks.has("experimental.step")).toBe(false);
+	expect(enabled.toolOptions("context_usage")).toEqual({ codemode: true });
+	expect(enabled.toolOptions("compact")).toEqual({ codemode: false });
+	expect(enabled.toolOptions("compact_stage")).toEqual({ codemode: false });
 	expect(await enabled.tool("compact_stage", "session", { summary: "" })).toBe("Stage compaction needs a non-empty summary.");
 	await enabled.cleanup();
 	expect(enabled.calls).toContain("dispose experimental.idle");
 	expect(enabled.subscription()?.aborted).toBe(true);
 });
 
-test("stable system prefix with changing context usage", async () => {
-	const host = await start({ s: [measured(1200)] }, { systemTelemetry: false, auto: true });
+test("the reminder survives a reload without duplicating or starting compaction mid-turn", async () => {
+	const storage = new Map<string, string>();
+	const options = { auto: true, systemTelemetry: false, storage };
+	const first = await start({ s: [measured(5500)] }, options);
+	await first.request("s");
+	expect(first.reminders()).toHaveLength(1);
+	expect(first.calls.some(call => Array.isArray(call) && call[0] === "compact")).toBe(false);
+	await first.cleanup();
+	const next = await start({ s: [measured(5800)] }, options);
+	await next.request("s");
+	expect(next.reminders()).toHaveLength(0);
+	await next.cleanup();
+});
+
+test("stable system prefix with telemetry off and one stage nudge after the 55% threshold", async () => {
+	const host = await start({ s: [measured(5499)] }, { systemTelemetry: false, auto: true });
 	try {
-		expect(await host.request("s")).toBe("");
-		host.setStored("s", [measured(5300)]);
-		expect(await host.request("s")).toBe("");
-		expect(await host.tool("context_usage", "s")).toContain("4700 left");
+		const firstPrefix = await host.request("s");
+		expect(firstPrefix).toContain("after research or planning and before implementation");
+		expect(host.messages()).toEqual([]);
+
+		// A measured jump past 60% still receives the first nudge; there is no lossy upper cap.
+		host.setStored("s", [measured(6200)]);
+		expect(await host.request("s")).toBe(firstPrefix);
+		expect(host.reminders()).toEqual([["synthetic", {
+			sessionID: "s",
+			id: "msg_compactauto_s_g0_a0_nudge",
+			text: expect.stringContaining("55%"),
+			description: "Context usage reminder",
+			delivery: "steer",
+		}]]);
+
+		expect(await host.request("s")).toBe(firstPrefix);
+		expect(host.messages()).toEqual([]);
+		expect(host.reminders()).toHaveLength(1);
+		expect(await host.tool("context_usage", "s")).toContain("3800 left");
 	} finally {
 		await host.cleanup();
 	}

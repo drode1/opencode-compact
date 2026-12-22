@@ -9,7 +9,7 @@ import path from "node:path";
 
 const cli = process.env.OPENCODE_CLI ?? "/Applications/OpenCode Dev.app/Contents/Resources/opencode-cli";
 const projectRoot = path.resolve(import.meta.dirname, "..");
-const expectedVersion = process.env.OPENCODE_EXPECTED_VERSION ?? "v0.0.0-dev-1554";
+const expectedVersion = process.env.OPENCODE_EXPECTED_VERSION ?? "v0.0.0-dev-1582";
 const version = spawnSync(cli, ["--version"], { encoding: "utf8" });
 assert.equal(version.status, 0, version.stderr);
 assert.ok(version.stdout.includes(expectedVersion), `Expected ${expectedVersion}, got ${version.stdout.trim()}`);
@@ -127,6 +127,7 @@ async function waitForCompactionStart(serverURL, sessionID) {
 
 const modelRequests = [];
 const toolResults = [];
+let nudgeStep = 0;
 let searchRequested = false;
 let stageMeasurementRequested = false;
 let idleThresholdReturned = false;
@@ -217,6 +218,18 @@ const modelServer = createServer(async (request, response) => {
 			"- The stage checkpoint is available in session instructions.",
 		].join("\n");
 		promptTokens = 700;
+	} else if (userText.includes("Context reminder probe")) {
+		promptTokens = 112_000;
+		if (++nudgeStep <= 2) {
+			toolCalls = [{
+				id: "call_nudge_" + nudgeStep, type: "function",
+				function: { name: "execute", arguments: JSON.stringify({ code: "return 1" }) },
+			}];
+			content = "";
+		} else {
+			content = "Reminder probe completed.";
+			promptTokens = 20_000;
+		}
 	} else if (allText.includes(stageCheckpointText)) {
 		content = "Implementation continued after the explicit research checkpoint.";
 		promptTokens = 20_000;
@@ -242,7 +255,7 @@ const modelServer = createServer(async (request, response) => {
 		toolCalls = [{
 			id: "call_search_stage_local",
 			type: "function",
-			function: { name: "execute", arguments: JSON.stringify({ code: 'return search("compact_stage")' }) },
+			function: { name: "execute", arguments: JSON.stringify({ code: 'return search("context_usage")' }) },
 		}];
 		content = "";
 	} else if (searchRequested && !stageMeasurementRequested && body.messages.some((message) => message.role === "tool")) {
@@ -258,16 +271,15 @@ const modelServer = createServer(async (request, response) => {
 		}];
 		content = "";
 	} else if (stageMeasurementRequested && !stageInvoked && body.messages.some((message) => message.role === "tool")) {
+		assert.ok(availableTools.includes("compact_stage") && availableTools.includes("compact"));
 		stageInvoked = true;
 		promptTokens = 95_000;
 		toolCalls = [{
 			id: "call_stage_local_1",
 			type: "function",
 			function: {
-				name: "execute",
-				arguments: JSON.stringify({
-					code: `return await tools.compact_stage({ summary: ${JSON.stringify(stageCheckpointText)} })`,
-				}),
+				name: "compact_stage",
+				arguments: JSON.stringify({ summary: stageCheckpointText }),
 			},
 		}];
 		content = "";
@@ -457,6 +469,17 @@ try {
 	console.log(`Post-stage request 2: ${layout(secondAfterStage)}`);
 	console.log(`PASS: stage checkpoint present in both post-stage requests; system messages byte-identical, first request is a message prefix of the second (${Buffer.byteLength(systems[0])} bytes, sha256 ${createHash("sha256").update(systems[0]).digest("hex")}).`);
 
+	await runCli(
+		["--server", serverURL, "run", "--model", "compact-sim/sim", "--format", "json", "--title", "compact-auto nudge", "Context reminder probe."],
+		path.join(runDir, "nudge-run.log"),
+	);
+	const nudged = modelRequests.filter(body => body.messages.some(m => messageText(m).includes("Context reminder probe")));
+	assert.ok(nudged.length >= 3);
+	assert.equal(new Set(nudged.map(body => JSON.stringify(systemMessages(body)))).size, 1);
+	const reminders = nudged.at(-1).messages.filter(m => messageText(m).includes("Measured context usage has reached"));
+	assert.equal(reminders.length, 1, "Expected one synthetic reminder in history");
+	assert.equal(reminders[0].role, "user");
+	console.log("PASS: one synthetic reminder during a multi-step turn, stable system prefix.");
 	const idleOutput = await runCli(
 		["--server", serverURL, "run", "--model", "compact-sim/sim", "--format", "json", "--title", "compact-auto idle probe", "Idle threshold probe."],
 		path.join(runDir, "idle-run.log"),

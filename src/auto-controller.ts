@@ -16,6 +16,7 @@ interface AutoState {
 	stageBaseline?: number;
 	stageBaselinePending: boolean;
 	stageSignal?: string;
+	stageNudgeGeneration?: number;
 	retryAfter?: number;
 	waitForRetryBaseline: boolean;
 	pendingID?: string;
@@ -114,7 +115,7 @@ export interface AutoController {
 	onIdle(sessionID: string, hasBackground: boolean): Promise<void>;
 	onEvent(event: unknown): Promise<void>;
 	eventLost(): Promise<void>;
-	onContext(sessionID: string, messages: readonly StoredMessage[], window?: number): Promise<{ used?: number }>;
+	onContext(sessionID: string, messages: readonly StoredMessage[], window?: number): Promise<{ used?: number; stageNudge?: string }>;
 	manual(sessionID: string, input: unknown): Promise<string>;
 	stage(sessionID: string, input: unknown): Promise<string>;
 	status(sessionID: string): Promise<string>;
@@ -126,6 +127,7 @@ export async function createAutoController(
 	getModel: (sessionID: string) => { providerID: string; id: string } | undefined,
 ): Promise<AutoController> {
 	const enabled = ctx.options.auto === true;
+	const controllerStartedAt = Date.now();
 	const states = new Map<string, AutoState>();
 	const locks = new Map<string, Promise<void>>();
 	let eventFailure: string | undefined;
@@ -440,6 +442,19 @@ export async function createAutoController(
 			const state = await stateFor(sessionID);
 			const used = lastUsage(messages, state.completedAt);
 			await prepareMeasurement(sessionID, state, { used, window });
+			if (
+				state.status !== "disabled" &&
+				!state.pendingID &&
+				!state.activeEventID &&
+				used !== undefined &&
+				window !== undefined &&
+				used >= Math.ceil((window / 100) * 55) &&
+				state.stageNudgeGeneration !== state.generation
+			) {
+				state.stageNudgeGeneration = state.generation;
+				const saved = await save(sessionID, state);
+				return { used, stageNudge: saved ? `${compactID(sessionID, state.generation, 0)}_nudge` : undefined };
+			}
 			return { used };
 		});
 	}
@@ -590,6 +605,43 @@ export async function createAutoController(
 				return;
 			}
 			if (!state.activeEventID) {
+				if (enabled && !eventFailure && state.status !== "disabled" && !state.pendingID) {
+					try {
+						const messages = (await ctx.session.context({ sessionID })) as readonly StoredMessage[];
+						const endedAt = typeof event.created === "number" ? event.created : Date.now();
+						const completedAfter = state.completedAt === undefined ? controllerStartedAt : state.completedAt + 1;
+						const completed = messages
+							.filter(
+								(message) =>
+									message.type === "compaction" &&
+									message.status === "completed" &&
+									message.reason === reason &&
+									message.time.created >= completedAfter &&
+									message.time.created <= endedAt,
+							)
+							.at(-1);
+						if (completed) {
+							state.generation += 1;
+							state.attempt = 0;
+							state.failures = 0;
+							state.baseline = undefined;
+							state.baselinePending = true;
+							state.stageBaseline = undefined;
+							state.stageBaselinePending = true;
+							state.stageSignal = undefined;
+							state.completedAt = completed.time.created;
+							state.retryAfter = undefined;
+							state.waitForRetryBaseline = false;
+							state.pendingExternalOverlap = false;
+							state.status = undefined;
+							state.note = undefined;
+							await save(sessionID, state);
+							return;
+						}
+					} catch {
+						// Without the completed session record, preserve the fail-safe disable below.
+					}
+				}
 				if (enabled) {
 					state.status = "disabled";
 					state.note = "compaction ended without a matching start; automatic compaction disabled";

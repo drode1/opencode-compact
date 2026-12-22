@@ -3,6 +3,12 @@ import { createAutoController } from "./auto-controller.js";
 import { contextLine } from "./context-usage.js";
 import { modelWindow, type ModelList, type StoredMessage } from "./usage-source.js";
 
+const stageInstruction =
+	"At the boundary after research or planning and before implementation, call compact_stage({summary}) with a concise checkpoint of the goal, findings, decisions, files, constraints and next step. The tool defers compaction until the session is idle; do not interrupt active work.";
+
+const stageNudge =
+	"Measured context usage has reached at least 55% of the current window. When research or planning is complete and implementation is next, call compact_stage({summary}) with a concise checkpoint of the goal, findings, decisions, files, constraints and next step. Otherwise continue the current work; this reminder does not itself compact or interrupt.";
+
 interface Snapshot {
 	used?: number;
 	window?: number;
@@ -41,7 +47,7 @@ const plugin: Plugin.Plugin = {
 			const stored = await ctx.session.context({ sessionID: event.sessionID }).catch(() => []);
 			const window = modelWindow(models, event.model.providerID, event.model.id);
 			const measurement = await auto.onContext(event.sessionID, stored as readonly StoredMessage[], window);
-			const { used } = measurement;
+			const { used, stageNudge: nudgeID } = measurement;
 			const previous = snapshots.get(event.sessionID);
 			const started = previous?.started ?? stored[0]?.time.created ?? now;
 			snapshots.set(event.sessionID, {
@@ -52,6 +58,18 @@ const plugin: Plugin.Plugin = {
 				started,
 				model: { providerID: event.model.providerID, id: event.model.id },
 			});
+			if (auto.enabled) {
+				event.system.push({ type: "text", text: stageInstruction });
+				if (nudgeID) {
+					await ctx.session.synthetic({
+						sessionID: event.sessionID,
+						id: nudgeID,
+						text: stageNudge,
+						description: "Context usage reminder",
+						delivery: "steer",
+					}).catch(() => console.warn("compact: unable to deliver context reminder"));
+				}
+			}
 			// Dynamic telemetry invalidates the cached system prefix on every step.
 			if (ctx.options.systemTelemetry !== false) {
 				const status = await auto.status(event.sessionID);
@@ -98,7 +116,7 @@ const plugin: Plugin.Plugin = {
 					required: ["summary"],
 					additionalProperties: false,
 				},
-				options: { codemode: true },
+				options: { codemode: false },
 				execute: async (input, context) => {
 					const result = await auto.manual(context.sessionID, input);
 					const previous = snapshots.get(context.sessionID);
@@ -124,7 +142,7 @@ const plugin: Plugin.Plugin = {
 						required: ["summary"],
 						additionalProperties: false,
 					},
-					options: { codemode: true },
+					options: { codemode: false },
 					execute: async (input, context) => ({ content: await auto.stage(context.sessionID, input) }),
 				});
 			}
