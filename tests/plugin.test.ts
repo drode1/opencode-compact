@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import type { Plugin } from "@opencode/plugin";
 import plugin from "../src/index.js";
+import { contextLine } from "../src/context-usage.js";
 import { compactID, stageContinuationID } from "../src/auto-compact.js";
 import type { ModelList, StoredMessage } from "../src/usage-source.js";
 import { IsolatedFleetReceiverSimulator } from "./fleet-receiver-simulator.js";
@@ -22,7 +23,7 @@ const model = { providerID: "p", id: "m" };
 /** A plugin host that records what the plugin asks OpenCode to do. */
 async function start(
 	stored: Record<string, StoredMessage[]> = {},
-	options: { systemTelemetry?: boolean; contextFails?: boolean; storageSetFails?: boolean; auto?: boolean; omitAutoOption?: boolean; storage?: Map<string, string>; compactErrors?: unknown[]; syntheticErrors?: unknown[]; fleetReceiver?: IsolatedFleetReceiverSimulator } = {},
+	options: { systemTelemetry?: boolean | "exact" | "stable"; contextFails?: boolean; storageSetFails?: boolean; auto?: boolean; omitAutoOption?: boolean; storage?: Map<string, string>; compactErrors?: unknown[]; syntheticErrors?: unknown[]; fleetReceiver?: IsolatedFleetReceiverSimulator } = {},
 ) {
 	let models: ModelList = { data: [{ ...model, limit: { context: 10_000 } }] };
 	let hook: ((event: ContextEvent) => Promise<void>) | undefined;
@@ -184,7 +185,7 @@ test("строка запроса считает последний измере
 			// The answer that is still streaming has no token count yet.
 			{ type: "assistant", time: { created } },
 		],
-	});
+	}, { systemTelemetry: "exact" });
 
 	const line = await host.request("s1");
 	expect(line).toContain("session 1m 5s");
@@ -197,7 +198,7 @@ test("порог Astra учитывает входной лимит и запи�
 	const host = await start({
 		before: [{ type: "assistant", time, tokens: tokens(217_000, 300, 100, 100, 99) }],
 		at: [{ type: "assistant", time, tokens: tokens(217_000, 300, 100, 100, 100) }],
-	});
+	}, { systemTelemetry: "exact" });
 	await host.updateModels({ data: [{ ...model, limit: { context: 400_000, input: 272_000 } }] });
 	expect(await host.request("before")).not.toContain("call compact");
 	expect(await host.request("at")).toContain("54400 left of 272000 | 80% used");
@@ -206,7 +207,7 @@ test("порог Astra учитывает входной лимит и запи�
 });
 
 test("окно ограничено контекстом, нулевой или отсутствующий лимит не участвует", async () => {
-	const host = await start({ s: [{ type: "assistant", time: { created: Date.now() }, tokens: tokens(100, 0, 0, 0) }] });
+	const host = await start({ s: [{ type: "assistant", time: { created: Date.now() }, tokens: tokens(100, 0, 0, 0) }] }, { systemTelemetry: "exact" });
 	for (const limit of [{ input: 2000, context: 1000 }, { input: 1000 }, { input: 0, context: 1000 }, { input: 1000, context: 0 }]) {
 		await host.updateModels({ data: [{ ...model, limit }] });
 		expect(await host.request("s")).toContain("900 left of 1000 | 10% used");
@@ -217,7 +218,7 @@ test("окно ограничено контекстом, нулевой или 
 });
 
 test("без сохранённого контекста числа не угадываются", async () => {
-	const host = await start({}, { contextFails: true });
+	const host = await start({}, { systemTelemetry: "exact",  contextFails: true });
 	const line = await host.request("s1");
 	expect(line).toContain("session 0s | tokens unknown | window unknown");
 	expect(line).not.toContain("call compact");
@@ -257,7 +258,7 @@ test("compact без summary не трогает сессию", async () => {
 });
 
 test("окно обновляется по model.updated, cleanup снимает регистрации", async () => {
-	const host = await start({ s1: [{ type: "assistant", time: { created: Date.now() }, tokens: tokens(1000, 0, 0, 0) }] });
+	const host = await start({ s1: [{ type: "assistant", time: { created: Date.now() }, tokens: tokens(1000, 0, 0, 0) }] }, { systemTelemetry: "exact" });
 	await host.updateModels({ data: [{ ...model, limit: { context: 20_000 } }] });
 	expect(await host.request("s1")).toContain("19000 left of 20000 | 5% used");
 
@@ -1139,3 +1140,27 @@ test("stable system prefix with telemetry off and one stage nudge after the 55% 
 		await host.cleanup();
 	}
 });
+
+test("по умолчанию строка в системном префиксе меняется шагами, а не на каждом запросе", async () => {
+	const host = await start({ s1: [measured(1000)] });
+	const first = await host.request("s1");
+	expect(first).toMatch(/\(15-min step\) \| session \d+(h \d+m|m \d+s|s)\+ \| window 10000 \| 10%\+ used/);
+	for (const used of [1100, 1300, 1499]) {
+		host.setStored("s1", [measured(used)]);
+	}
+	// Same 15-minute step and the same 5% step: byte-identical prefix on every request.
+	expect(await host.request("s1")).toBe(first);
+	expect(await host.request("s1")).toBe(first);
+})
+
+test("стабильная строка округляет вниз и сохраняет напоминание с 80%", () => {
+	const now = Date.UTC(2026, 11, 10, 18, 31);
+	const line = contextLine({ used: 1499, window: 10_000, now, elapsed: 29 * 60_000, precision: "stable" });
+	expect(line).toContain("session 15m 0s+");
+	expect(line).toContain("window 10000 | 10%+ used");
+	expect(line).not.toContain("1499");
+	expect(contextLine({ used: 1499, window: 10_000, now: now + 60_000, elapsed: 30 * 60_000 - 1, precision: "stable" })).toBe(line);
+	expect(contextLine({ used: 1500, window: 10_000, now, elapsed: 29 * 60_000, precision: "stable" })).toContain("15%+ used");
+	expect(contextLine({ used: 7999, window: 10_000, now, precision: "stable" })).not.toContain("call compact");
+	expect(contextLine({ used: 8000, window: 10_000, now, precision: "stable" })).toContain("call compact");
+})

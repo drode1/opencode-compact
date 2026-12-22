@@ -70,10 +70,12 @@ const plugin: Plugin.Plugin = {
 					}).catch(() => console.warn("compact: unable to deliver context reminder"));
 				}
 			}
-			// Dynamic telemetry invalidates the cached system prefix on every step.
+			// A line that changes on every step invalidates the cached system prefix and the whole history after
+			// it. By default it changes in 15-minute and 5% steps; `"exact"` (or `true`) keeps every request exact.
 			if (ctx.options.systemTelemetry !== false) {
 				const status = await auto.status(event.sessionID);
-				event.system.push({ type: "text", text: `${contextLine({ used, window, now, elapsed: now - started })}${status}` });
+				const precision = ctx.options.systemTelemetry === true || ctx.options.systemTelemetry === "exact" ? "exact" : "stable";
+				event.system.push({ type: "text", text: `${contextLine({ used, window, now, elapsed: now - started, precision })}${status}` });
 			}
 		});
 
