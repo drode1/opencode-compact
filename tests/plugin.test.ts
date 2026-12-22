@@ -237,6 +237,7 @@ test("compact сохраняет checkpoint до запроса сжатия и 
 	expect(result).toStartWith("Compaction queued (msg_compactauto_s1_g0_a1, manual).");
 	expect(host.calls).toEqual([
 		["put", { sessionID: "s1", key: "checkpoint", value: "Цель и состояние" }],
+		["remove", { sessionID: "s1", key: "compact-auto-stage" }],
 		["compact", { sessionID: "s1", id: compactID("s1", 0, 1), delivery: "queue" }],
 	]);
 	expect(await host.tool("context_usage", "s1")).toContain("requests 0 | compact pending");
@@ -704,7 +705,7 @@ test("long research defers stage compaction until idle, then carries one checkpo
 		type: "session.compaction.ended",
 		data: { sessionID: "session", reason: "auto", text: "summary" },
 	});
-	expect(host.calls).toContainEqual(["remove", {
+	expect(host.calls).not.toContainEqual(["remove", {
 		sessionID: "session",
 		key: "compact-auto-stage",
 	}]);
@@ -737,8 +738,42 @@ test("long research defers stage compaction until idle, then carries one checkpo
 		{ type: "compaction", status: "completed", time: { created: Date.now() } },
 		measured(2000, Date.now() + 2),
 	]);
-	expect(await host.request("session")).toContain(`Stage checkpoint from the completed compaction: ${summary}`);
-	expect(await host.request("session")).not.toContain(`Stage checkpoint from the completed compaction: ${summary}`);
+	await host.cleanup();
+});
+
+test("system stays unchanged after stage compaction and the checkpoint entry is retained until manual compact", async () => {
+	const host = await start({ session: [measured(100_000)] }, { auto: true, systemTelemetry: false });
+	await host.updateModels({ data: [{ ...model, limit: { context: 200_000 } }] });
+	await host.request("session");
+	host.setStored("session", [measured(130_000)]);
+	await host.request("session");
+	await host.tool("compact_stage", "session", { summary: "Research findings; implementation next." });
+	await host.idle("session");
+	const startedAt = Date.now();
+	await host.emit({
+		id: "evt-stable-start",
+		created: startedAt,
+		type: "session.compaction.started",
+		data: { sessionID: "session", reason: "auto", inputID: compactID("session", 0, 1) },
+	});
+	await host.emit({
+		id: "evt-stable-end",
+		created: startedAt + 1,
+		type: "session.compaction.ended",
+		data: { sessionID: "session", reason: "auto", text: "summary" },
+	});
+	host.setStored("session", [
+		{ type: "compaction", status: "completed", time: { created: startedAt + 1 } },
+		measured(2000, startedAt + 2),
+	]);
+	const stageRemoval = ["remove", { sessionID: "session", key: "compact-auto-stage" }];
+	const first = await host.request("session");
+	expect(await host.request("session")).toBe(first);
+	expect(first).toBe("");
+	expect(host.calls).not.toContainEqual(stageRemoval);
+
+	expect(await host.tool("compact", "session", { summary: "Newer checkpoint" })).toStartWith("Compaction queued");
+	expect(host.calls).toContainEqual(stageRemoval);
 	await host.cleanup();
 });
 

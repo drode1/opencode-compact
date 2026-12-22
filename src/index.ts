@@ -41,7 +41,7 @@ const plugin: Plugin.Plugin = {
 			const stored = await ctx.session.context({ sessionID: event.sessionID }).catch(() => []);
 			const window = modelWindow(models, event.model.providerID, event.model.id);
 			const measurement = await auto.onContext(event.sessionID, stored as readonly StoredMessage[], window);
-			const { used, followupSummary } = measurement;
+			const { used } = measurement;
 			const previous = snapshots.get(event.sessionID);
 			const started = previous?.started ?? stored[0]?.time.created ?? now;
 			snapshots.set(event.sessionID, {
@@ -56,9 +56,6 @@ const plugin: Plugin.Plugin = {
 			if (ctx.options.systemTelemetry !== false) {
 				const status = await auto.status(event.sessionID);
 				event.system.push({ type: "text", text: `${contextLine({ used, window, now, elapsed: now - started })}${status}` });
-			}
-			if (followupSummary) {
-				event.system.push({ type: "text", text: `Stage checkpoint from the completed compaction: ${followupSummary}` });
 			}
 		});
 

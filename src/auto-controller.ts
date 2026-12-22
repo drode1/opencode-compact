@@ -16,7 +16,6 @@ interface AutoState {
 	stageBaseline?: number;
 	stageBaselinePending: boolean;
 	stageSignal?: string;
-	followupSummary?: string;
 	retryAfter?: number;
 	waitForRetryBaseline: boolean;
 	pendingID?: string;
@@ -45,6 +44,7 @@ interface Measurement {
 }
 
 const STATE_PREFIX = "compact-auto:v1:";
+const STAGE_KEY = "compact-auto-stage";
 const EVENT_FAILURE_KEY = `${STATE_PREFIX}events-unavailable`;
 const initialState = (): AutoState => ({
 	version: 1,
@@ -114,7 +114,7 @@ export interface AutoController {
 	onIdle(sessionID: string, hasBackground: boolean): Promise<void>;
 	onEvent(event: unknown): Promise<void>;
 	eventLost(): Promise<void>;
-	onContext(sessionID: string, messages: readonly StoredMessage[], window?: number): Promise<{ used?: number; followupSummary?: string }>;
+	onContext(sessionID: string, messages: readonly StoredMessage[], window?: number): Promise<{ used?: number }>;
 	manual(sessionID: string, input: unknown): Promise<string>;
 	stage(sessionID: string, input: unknown): Promise<string>;
 	status(sessionID: string): Promise<string>;
@@ -293,13 +293,12 @@ export async function createAutoController(
 			} catch {
 				return "Checkpoint could not be saved; the already queued compaction was not changed.";
 			}
-			const stageKey = state.pendingStageKey;
 			state.pendingSource = "manual";
 			state.pendingSummary = checkpoint;
 			state.pendingStageKey = undefined;
 			state.stageSignal = undefined;
 			await save(sessionID, state);
-			if (stageKey) await ctx.session.instructions.entry.remove({ sessionID, key: stageKey }).catch(() => undefined);
+			await ctx.session.instructions.entry.remove({ sessionID, key: STAGE_KEY }).catch(() => undefined);
 			return `Manual checkpoint attached to existing compaction (${state.pendingID}); no duplicate compaction was queued.`;
 		}
 
@@ -349,7 +348,7 @@ export async function createAutoController(
 		const attempt = state.attempt + 1;
 		const id = compactID(sessionID, state.generation, attempt);
 		const previousStatus = state.status;
-		const stageKey = source === "stage" ? "compact-auto-stage" : undefined;
+		const stageKey = source === "stage" ? STAGE_KEY : undefined;
 		state.attempt = attempt;
 		if (state.status !== "disabled") state.status = "pending";
 		state.pendingID = id;
@@ -375,6 +374,8 @@ export async function createAutoController(
 				await failedAttempt(sessionID, state, id);
 				return "Checkpoint could not be saved; no compaction was queued.";
 			}
+			// The newer manual checkpoint supersedes the retained stage one.
+			await ctx.session.instructions.entry.remove({ sessionID, key: STAGE_KEY }).catch(() => undefined);
 		}
 		if (stageKey && summary) {
 			try {
@@ -439,12 +440,7 @@ export async function createAutoController(
 			const state = await stateFor(sessionID);
 			const used = lastUsage(messages, state.completedAt);
 			await prepareMeasurement(sessionID, state, { used, window });
-			const followupSummary = state.followupSummary;
-			if (followupSummary !== undefined) {
-				state.followupSummary = undefined;
-				await save(sessionID, state);
-			}
-			return { used, followupSummary };
+			return { used };
 		});
 	}
 
@@ -532,7 +528,6 @@ export async function createAutoController(
 			await eventLost();
 			return;
 		}
-		let stageKeyToRemove: string | undefined;
 		let stageContinuation: { id: string; summary: string } | undefined;
 		await serialized(sessionID, async () => {
 			const state = await stateFor(sessionID);
@@ -611,8 +606,6 @@ export async function createAutoController(
 			const ownsPending = state.activeOwned && state.pendingID !== undefined && state.activeID === state.pendingID;
 			const pendingOther = state.pendingID !== undefined && !ownsPending;
 			if (ownsPending && state.pendingSource === "stage" && state.pendingSummary) {
-				state.followupSummary = state.pendingSummary;
-				stageKeyToRemove = state.pendingStageKey;
 				stageContinuation = {
 					id: stageContinuationID(sessionID, state.generation + 1),
 					summary: state.pendingSummary,
@@ -641,9 +634,6 @@ export async function createAutoController(
 			clearActive(state);
 			await save(sessionID, state);
 		});
-		if (stageKeyToRemove) {
-			await ctx.session.instructions.entry.remove({ sessionID, key: stageKeyToRemove }).catch(() => undefined);
-		}
 		if (stageContinuation) {
 			try {
 				await ctx.session.synthetic({
