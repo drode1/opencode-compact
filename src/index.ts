@@ -52,8 +52,11 @@ const plugin: Plugin.Plugin = {
 				started,
 				model: { providerID: event.model.providerID, id: event.model.id },
 			});
-			const status = await auto.status(event.sessionID);
-			event.system.push({ type: "text", text: `${contextLine({ used, window, now, elapsed: now - started })}${status}` });
+			// Dynamic telemetry invalidates the cached system prefix on every step.
+			if (ctx.options.systemTelemetry !== false) {
+				const status = await auto.status(event.sessionID);
+				event.system.push({ type: "text", text: `${contextLine({ used, window, now, elapsed: now - started })}${status}` });
+			}
 			if (followupSummary) {
 				event.system.push({ type: "text", text: `Stage checkpoint from the completed compaction: ${followupSummary}` });
 			}

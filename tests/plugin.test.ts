@@ -21,7 +21,7 @@ const model = { providerID: "p", id: "m" };
 /** A plugin host that records what the plugin asks OpenCode to do. */
 async function start(
 	stored: Record<string, StoredMessage[]> = {},
-	options: { contextFails?: boolean; storageSetFails?: boolean; auto?: boolean; omitAutoOption?: boolean; storage?: Map<string, string>; compactErrors?: unknown[]; syntheticErrors?: unknown[]; fleetReceiver?: IsolatedFleetReceiverSimulator } = {},
+	options: { systemTelemetry?: boolean; contextFails?: boolean; storageSetFails?: boolean; auto?: boolean; omitAutoOption?: boolean; storage?: Map<string, string>; compactErrors?: unknown[]; syntheticErrors?: unknown[]; fleetReceiver?: IsolatedFleetReceiverSimulator } = {},
 ) {
 	let models: ModelList = { data: [{ ...model, limit: { context: 10_000 } }] };
 	let hook: ((event: ContextEvent) => Promise<void>) | undefined;
@@ -38,7 +38,7 @@ async function start(
 	const eventFailureSeen = Promise.withResolvers<void>();
 
 	const ctx = {
-		options: options.omitAutoOption ? {} : { auto: options.auto ?? false },
+		options: options.omitAutoOption ? {} : { systemTelemetry: options.systemTelemetry, auto: options.auto ?? false },
 		storage: {
 			get: async (key: string) => storage.get(key),
 			set: async (key: string, value: string) => {
@@ -124,7 +124,7 @@ async function start(
 		async request(sessionID: string) {
 			const event: ContextEvent = { sessionID, model, system: [], messages: [] };
 			await contextHook(event);
-			expect(event.system.length).toBeGreaterThan(0);
+			if (options.systemTelemetry !== false) expect(event.system.length).toBeGreaterThan(0);
 			return event.system.map((part) => part.text).join("\n");
 		},
 		async tool(name: string, sessionID: string, input: unknown = {}) {
@@ -1038,4 +1038,16 @@ test("auto is off by default, enabled only by explicit option, and cleanup dispo
 	await enabled.cleanup();
 	expect(enabled.calls).toContain("dispose experimental.idle");
 	expect(enabled.subscription()?.aborted).toBe(true);
+});
+
+test("stable system prefix with changing context usage", async () => {
+	const host = await start({ s: [measured(1200)] }, { systemTelemetry: false, auto: true });
+	try {
+		expect(await host.request("s")).toBe("");
+		host.setStored("s", [measured(5300)]);
+		expect(await host.request("s")).toBe("");
+		expect(await host.tool("context_usage", "s")).toContain("4700 left");
+	} finally {
+		await host.cleanup();
+	}
 });
