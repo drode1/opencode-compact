@@ -1,6 +1,7 @@
 // Isolated CLI probe for compact-auto. Uses only a local synthetic OpenAI-compatible model.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { appendFile, mkdtemp, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -141,6 +142,7 @@ function messageText(message) {
 
 let stageInvoked = false;
 const stageCheckpointText = "Goal: move from research to implementation. Findings: isolated local harness. Files: plugin source and tests. Decisions: preserve queued compaction. Next: continue implementation.";
+const stageFollowUp = "Second stage follow-up: continue the implementation.";
 const checkpointRequests = [];
 const compactionModelRequests = [];
 const usageObservations = [];
@@ -334,7 +336,7 @@ try {
 			},
 		},
 		plugins: [
-			{ package: "./plugins/compact-auto", options: { auto: true } },
+			{ package: "./plugins/compact-auto", options: { auto: true, systemTelemetry: false } },
 			{ package: "./plugins/step-hook-probe", options: { output: stepProbePath } },
 		],
 	};
@@ -425,6 +427,35 @@ try {
 	assert.equal(observedReduction, 75_000, "The simulated post-compaction token reduction changed unexpectedly.");
 	assert.ok(observedReduction >= 30_000, "The synthetic continuation did not measure the minimum 15%-window reduction.");
 	assert.equal(stageResult.messages.filter((message) => message.type === "compaction").length, 1, "Stage continuation caused a duplicate compaction cycle.");
+
+	await runCli(
+		["--server", serverURL, "run", "--session", stageSessionID, "--model", "compact-sim/sim", "--format", "json", stageFollowUp],
+		path.join(runDir, "stage-follow-up-run.log"),
+	);
+	const firstAfterStage = modelRequests[checkpointRequests[0].request - 1];
+	const secondAfterStage = checkpointRequests.map((entry) => modelRequests[entry.request - 1])
+		.find((body) => body !== firstAfterStage && body.messages.some((message) => message.role === "user" && messageText(message).includes(stageFollowUp)));
+	assert.ok(secondAfterStage, "The second post-stage model request did not carry the stage checkpoint.");
+	const systemMessages = (body) => body.messages.filter((message) => message.role === "system" || message.role === "developer");
+	const systems = [firstAfterStage, secondAfterStage].map((body) => JSON.stringify(systemMessages(body)));
+	await writeFile(path.join(runDir, "stage-system-1.json"), systems[0], { mode: 0o600 });
+	await writeFile(path.join(runDir, "stage-system-2.json"), systems[1], { mode: 0o600 });
+	await writeFile(path.join(runDir, "model-requests.json"), JSON.stringify(modelRequests, null, 1), { mode: 0o600 });
+	// The entry is not in the system baseline yet: the server delivers it as a system update in the history.
+	const stageEntry = `Stage transition checkpoint: ${stageCheckpointText}`;
+	for (const body of [firstAfterStage, secondAfterStage]) {
+		assert.ok(body.messages.some((message) => messageText(message).includes(stageEntry)), "The stage checkpoint entry is missing from a post-stage request.");
+	}
+	assert.equal(
+		JSON.stringify(secondAfterStage.messages.slice(0, firstAfterStage.messages.length)),
+		JSON.stringify(firstAfterStage.messages),
+		"The second post-stage request does not keep the first request as its message prefix.",
+	);
+	assert.equal(systems[1], systems[0], "System messages changed between the two post-stage requests.");
+	const layout = (body) => body.messages.map((message, index) => `${index}:${message.role}${messageText(message).includes(stageCheckpointText) ? "*" : ""}`).join(" ");
+	console.log(`Post-stage request 1: ${layout(firstAfterStage)}`);
+	console.log(`Post-stage request 2: ${layout(secondAfterStage)}`);
+	console.log(`PASS: stage checkpoint present in both post-stage requests; system messages byte-identical, first request is a message prefix of the second (${Buffer.byteLength(systems[0])} bytes, sha256 ${createHash("sha256").update(systems[0]).digest("hex")}).`);
 
 	const idleOutput = await runCli(
 		["--server", serverURL, "run", "--model", "compact-sim/sim", "--format", "json", "--title", "compact-auto idle probe", "Idle threshold probe."],
