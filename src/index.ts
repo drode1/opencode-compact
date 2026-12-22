@@ -1,4 +1,4 @@
-import { Plugin } from "@opencode/plugin";
+import type { Plugin } from "@opencode/plugin";
 import { createAutoController } from "./auto-controller.js";
 import { contextLine } from "./context-usage.js";
 import { modelWindow, type ModelList, type StoredMessage } from "./usage-source.js";
@@ -13,7 +13,7 @@ interface Snapshot {
 	model: { providerID: string; id: string };
 }
 
-export default Plugin.define({
+const plugin: Plugin.Plugin = {
 	id: "compact",
 	async setup(ctx) {
 		const snapshots = new Map<string, Snapshot>();
@@ -138,4 +138,6 @@ export default Plugin.define({
 			await eventTask;
 		};
 	},
-});
+};
+
+export default plugin;
