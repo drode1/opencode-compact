@@ -17,13 +17,11 @@
     "version:bump": "bash .deploy/bump-version.sh",
     "probe:live": "bun scripts/probe-compact-inbox.ts"
   },
-  "dependencies": {
-    "@opencode/plugin": "^2.5.1"
-  },
   "devDependencies": {
     "@types/bun": "1.4.5",
     "bun": "1.4.5",
-    "typescript": "^5.9.0"
+    "typescript": "^5.9.0",
+    "@opencode/plugin": "^2.5.1"
   },
   "allowScripts": {
     "bun@1.4.5": true
