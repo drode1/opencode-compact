@@ -69,15 +69,7 @@ const plugin: Plugin.Plugin = {
 						delivery: "steer",
 					}).catch(() => console.warn("compact: unable to deliver context reminder"));
 				}
-			}
-			// A line that changes on every step invalidates the cached system prefix and the whole history after
-			// it. By default it changes in 15-minute and 5% steps; `"exact"` (or `true`) keeps every request exact.
-			if (ctx.options.systemTelemetry !== false) {
-				const status = await auto.status(event.sessionID);
-				const precision = ctx.options.systemTelemetry === true || ctx.options.systemTelemetry === "exact" ? "exact" : "stable";
-				event.system.push({ type: "text", text: `${contextLine({ used, window, now, elapsed: now - started, precision })}${status}` });
-			}
-		});
+			}		});
 
 		const idleRegistration = auto.enabled
 			? await ctx.session.hook("experimental.idle", async (event) => {

@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
 import type { Plugin } from "@opencode/plugin";
 import plugin from "../src/index.js";
-import { contextLine } from "../src/context-usage.js";
 import { compactID, stageContinuationID } from "../src/auto-compact.js";
 import type { ModelList, StoredMessage } from "../src/usage-source.js";
 import { IsolatedFleetReceiverSimulator } from "./fleet-receiver-simulator.js";
@@ -23,7 +22,7 @@ const model = { providerID: "p", id: "m" };
 /** A plugin host that records what the plugin asks OpenCode to do. */
 async function start(
 	stored: Record<string, StoredMessage[]> = {},
-	options: { systemTelemetry?: boolean | "exact" | "stable"; contextFails?: boolean; storageSetFails?: boolean; auto?: boolean; omitAutoOption?: boolean; storage?: Map<string, string>; compactErrors?: unknown[]; syntheticErrors?: unknown[]; fleetReceiver?: IsolatedFleetReceiverSimulator } = {},
+	options: { contextFails?: boolean; storageSetFails?: boolean; auto?: boolean; omitAutoOption?: boolean; storage?: Map<string, string>; compactErrors?: unknown[]; syntheticErrors?: unknown[]; fleetReceiver?: IsolatedFleetReceiverSimulator } = {},
 ) {
 	let models: ModelList = { data: [{ ...model, limit: { context: 10_000 } }] };
 	let hook: ((event: ContextEvent) => Promise<void>) | undefined;
@@ -41,7 +40,7 @@ async function start(
 	const eventFailureSeen = Promise.withResolvers<void>();
 
 	const ctx = {
-		options: options.omitAutoOption ? {} : { systemTelemetry: options.systemTelemetry, auto: options.auto ?? false },
+		options: options.omitAutoOption ? {} : { auto: options.auto ?? false },
 		storage: {
 			get: async (key: string) => storage.get(key),
 			set: async (key: string, value: string) => {
@@ -131,8 +130,11 @@ async function start(
 			const event: ContextEvent = { sessionID, model, system: [], messages: [...initialMessages] };
 			await contextHook(event);
 			lastMessages = event.messages;
-			if (options.systemTelemetry !== false) expect(event.system.length).toBeGreaterThan(0);
 			return event.system.map((part) => part.text).join("\n");
+		},
+		async usage(sessionID: string) {
+			await this.request(sessionID);
+			return this.tool("context_usage", sessionID);
 		},
 		async tool(name: string, sessionID: string, input: unknown = {}) {
 			const tool = tools.get(name);
@@ -175,7 +177,7 @@ const tokens = (input: number, output: number, reasoning: number, read: number, 
 });
 
 
-test("строка запроса считает последний измеренный ответ и окно модели", async () => {
+test("context_usage считает последний измеренный ответ и окно модели", async () => {
 	const created = Date.now() - 65_000;
 	const host = await start({
 		s1: [
@@ -185,9 +187,9 @@ test("строка запроса считает последний измере
 			// The answer that is still streaming has no token count yet.
 			{ type: "assistant", time: { created } },
 		],
-	}, { systemTelemetry: "exact" });
+	});
 
-	const line = await host.request("s1");
+	const line = await host.usage("s1");
 	expect(line).toContain("session 1m 5s");
 	expect(line).toContain("2000 left of 10000 | 80% used");
 	expect(line).toContain("write a checkpoint and call compact");
@@ -198,28 +200,29 @@ test("порог Astra учитывает входной лимит и запи�
 	const host = await start({
 		before: [{ type: "assistant", time, tokens: tokens(217_000, 300, 100, 100, 99) }],
 		at: [{ type: "assistant", time, tokens: tokens(217_000, 300, 100, 100, 100) }],
-	}, { systemTelemetry: "exact" });
+	});
 	await host.updateModels({ data: [{ ...model, limit: { context: 400_000, input: 272_000 } }] });
-	expect(await host.request("before")).not.toContain("call compact");
-	expect(await host.request("at")).toContain("54400 left of 272000 | 80% used");
-	expect(await host.tool("context_usage", "at")).toContain("call compact");
+	expect(await host.usage("before")).not.toContain("call compact");
+	const at = await host.usage("at");
+	expect(at).toContain("54400 left of 272000 | 80% used");
+	expect(at).toContain("call compact");
 	await host.cleanup();
 });
 
 test("окно ограничено контекстом, нулевой или отсутствующий лимит не участвует", async () => {
-	const host = await start({ s: [{ type: "assistant", time: { created: Date.now() }, tokens: tokens(100, 0, 0, 0) }] }, { systemTelemetry: "exact" });
+	const host = await start({ s: [{ type: "assistant", time: { created: Date.now() }, tokens: tokens(100, 0, 0, 0) }] });
 	for (const limit of [{ input: 2000, context: 1000 }, { input: 1000 }, { input: 0, context: 1000 }, { input: 1000, context: 0 }]) {
 		await host.updateModels({ data: [{ ...model, limit }] });
-		expect(await host.request("s")).toContain("900 left of 1000 | 10% used");
+		expect(await host.usage("s")).toContain("900 left of 1000 | 10% used");
 	}
 	await host.updateModels({ data: [{ ...model, limit: { input: 0, context: 0 } }] });
-	expect(await host.request("s")).toContain("window unknown");
+	expect(await host.usage("s")).toContain("window unknown");
 	await host.cleanup();
 });
 
 test("без сохранённого контекста числа не угадываются", async () => {
-	const host = await start({}, { systemTelemetry: "exact",  contextFails: true });
-	const line = await host.request("s1");
+	const host = await start({}, { contextFails: true });
+	const line = await host.usage("s1");
 	expect(line).toContain("session 0s | tokens unknown | window unknown");
 	expect(line).not.toContain("call compact");
 });
@@ -258,9 +261,9 @@ test("compact без summary не трогает сессию", async () => {
 });
 
 test("окно обновляется по model.updated, cleanup снимает регистрации", async () => {
-	const host = await start({ s1: [{ type: "assistant", time: { created: Date.now() }, tokens: tokens(1000, 0, 0, 0) }] }, { systemTelemetry: "exact" });
+	const host = await start({ s1: [{ type: "assistant", time: { created: Date.now() }, tokens: tokens(1000, 0, 0, 0) }] });
 	await host.updateModels({ data: [{ ...model, limit: { context: 20_000 } }] });
-	expect(await host.request("s1")).toContain("19000 left of 20000 | 5% used");
+	expect(await host.usage("s1")).toContain("19000 left of 20000 | 5% used");
 
 	await host.cleanup();
 	expect(host.subscription()?.aborted).toBe(true);
@@ -341,7 +344,7 @@ test("a pending compaction ID survives plugin reload and prevents duplicate enqu
 });
 
 test("completed external compaction with missed start re-arms the stage reminder", async () => {
-	const host = await start({ s: [measured(5500)] }, { auto: true, systemTelemetry: false });
+	const host = await start({ s: [measured(5500)] }, { auto: true });
 	const prefix = await host.request("s");
 	expect(host.reminders()).toHaveLength(1);
 	const created = Date.now();
@@ -763,7 +766,7 @@ test("long research defers stage compaction until idle, then carries one checkpo
 });
 
 test("system stays unchanged after stage compaction and the checkpoint entry is retained until manual compact", async () => {
-	const host = await start({ session: [measured(100_000)] }, { auto: true, systemTelemetry: false });
+	const host = await start({ session: [measured(100_000)] }, { auto: true });
 	await host.updateModels({ data: [{ ...model, limit: { context: 200_000 } }] });
 	await host.request("session");
 	host.setStored("session", [measured(130_000)]);
@@ -1102,7 +1105,7 @@ test("auto is off by default, enabled only by explicit option, and cleanup dispo
 
 test("the reminder survives a reload without duplicating or starting compaction mid-turn", async () => {
 	const storage = new Map<string, string>();
-	const options = { auto: true, systemTelemetry: false, storage };
+	const options = { auto: true, storage };
 	const first = await start({ s: [measured(5500)] }, options);
 	await first.request("s");
 	expect(first.reminders()).toHaveLength(1);
@@ -1114,8 +1117,8 @@ test("the reminder survives a reload without duplicating or starting compaction 
 	await next.cleanup();
 });
 
-test("stable system prefix with telemetry off and one stage nudge after the 55% threshold", async () => {
-	const host = await start({ s: [measured(5499)] }, { systemTelemetry: false, auto: true });
+test("stable system prefix and one stage nudge after the 55% threshold", async () => {
+	const host = await start({ s: [measured(5499)] }, { auto: true });
 	try {
 		const firstPrefix = await host.request("s");
 		expect(firstPrefix).toContain("after research or planning and before implementation");
@@ -1141,26 +1144,8 @@ test("stable system prefix with telemetry off and one stage nudge after the 55% 
 	}
 });
 
-test("по умолчанию строка в системном префиксе меняется шагами, а не на каждом запросе", async () => {
-	const host = await start({ s1: [measured(1000)] });
-	const first = await host.request("s1");
-	expect(first).toMatch(/\(15-min step\) \| session \d+(h \d+m|m \d+s|s)\+ \| window 10000 \| 10%\+ used/);
-	for (const used of [1100, 1300, 1499]) {
-		host.setStored("s1", [measured(used)]);
-	}
-	// Same 15-minute step and the same 5% step: byte-identical prefix on every request.
-	expect(await host.request("s1")).toBe(first);
-	expect(await host.request("s1")).toBe(first);
-})
-
-test("стабильная строка округляет вниз и сохраняет напоминание с 80%", () => {
-	const now = Date.UTC(2026, 11, 10, 18, 31);
-	const line = contextLine({ used: 1499, window: 10_000, now, elapsed: 29 * 60_000, precision: "stable" });
-	expect(line).toContain("session 15m 0s+");
-	expect(line).toContain("window 10000 | 10%+ used");
-	expect(line).not.toContain("1499");
-	expect(contextLine({ used: 1499, window: 10_000, now: now + 60_000, elapsed: 30 * 60_000 - 1, precision: "stable" })).toBe(line);
-	expect(contextLine({ used: 1500, window: 10_000, now, elapsed: 29 * 60_000, precision: "stable" })).toContain("15%+ used");
-	expect(contextLine({ used: 7999, window: 10_000, now, precision: "stable" })).not.toContain("call compact");
-	expect(contextLine({ used: 8000, window: 10_000, now, precision: "stable" })).toContain("call compact");
-})
+test("без auto плагин ничего не добавляет в системный префикс", async () => {
+	const host = await start({ s: [measured(9000)] });
+	expect(await host.request("s")).toBe("");
+	await host.cleanup();
+});

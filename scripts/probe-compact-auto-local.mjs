@@ -348,7 +348,7 @@ try {
 			},
 		},
 		plugins: [
-			{ package: "./plugins/compact-auto", options: { auto: true, systemTelemetry: false } },
+			{ package: "./plugins/compact-auto", options: { auto: true } },
 			{ package: "./plugins/step-hook-probe", options: { output: stepProbePath } },
 		],
 	};
