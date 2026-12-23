@@ -3,9 +3,6 @@ import { createAutoController } from "./auto-controller.js";
 import { contextLine } from "./context-usage.js";
 import { modelWindow, type ModelList, type StoredMessage } from "./usage-source.js";
 
-const stageInstruction =
-	"At the boundary after research or planning and before implementation, call compact_stage({summary}) with a concise checkpoint of the goal, findings, decisions, files, constraints and next step. The tool defers compaction until the session is idle; do not interrupt active work.";
-
 const stageNudge =
 	"Measured context usage has reached at least 55% of the current window. When research or planning is complete and implementation is next, call compact_stage({summary}) with a concise checkpoint of the goal, findings, decisions, files, constraints and next step. Otherwise continue the current work; this reminder does not itself compact or interrupt.";
 
@@ -58,8 +55,9 @@ const plugin: Plugin.Plugin = {
 				started,
 				model: { providerID: event.model.providerID, id: event.model.id },
 			});
+			// The stage instruction lives in compact_stage's description: an extra system part
+			// would differ from OpenCode's compaction request and miss the history cache.
 			if (auto.enabled) {
-				event.system.push({ type: "text", text: stageInstruction });
 				if (nudgeID) {
 					await ctx.session.synthetic({
 						sessionID: event.sessionID,
@@ -69,7 +67,8 @@ const plugin: Plugin.Plugin = {
 						delivery: "steer",
 					}).catch(() => console.warn("compact: unable to deliver context reminder"));
 				}
-			}		});
+			}
+		});
 
 		const idleRegistration = auto.enabled
 			? await ctx.session.hook("experimental.idle", async (event) => {
@@ -124,7 +123,7 @@ const plugin: Plugin.Plugin = {
 				editor.add({
 					name: "compact_stage",
 					description:
-						"At an explicit research-to-implementation or other stage boundary, defer compaction until the session is idle. It requires at least 30% measured usage and 15% growth since the first measurement of this session or after the last completed compaction. Summarize the goal, findings, files, decisions, constraints and next step.",
+						"Call this at the boundary after research or planning and before implementation, or at another stage boundary, with a concise checkpoint of the goal, findings, decisions, files, constraints and next step. Compaction is deferred until the session is idle; do not interrupt active work. It requires at least 30% measured usage and 15% growth since the first measurement of this session or after the last completed compaction.",
 					input: {
 						type: "object",
 						properties: {

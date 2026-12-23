@@ -13,6 +13,7 @@ interface ContextEvent {
 }
 
 interface FakeTool {
+	description?: string;
 	options?: { codemode?: boolean };
 	execute(input: unknown, context: { sessionID: string }): Promise<{ content: string }>;
 }
@@ -124,6 +125,7 @@ async function start(
 		storage,
 		toolNames: () => [...tools.keys()],
 		toolOptions: (name: string) => tools.get(name)?.options,
+		toolDescription: (name: string) => tools.get(name)?.description,
 		messages: () => lastMessages,
 		reminders: () => calls.filter(call => Array.isArray(call) && call[0] === "synthetic" && call[1]?.description === "Context usage reminder"),
 		async request(sessionID: string, initialMessages: unknown[] = []) {
@@ -793,7 +795,7 @@ test("system stays unchanged after stage compaction and the checkpoint entry is 
 	const stageRemoval = ["remove", { sessionID: "session", key: "compact-auto-stage" }];
 	const first = await host.request("session");
 	expect(await host.request("session")).toBe(first);
-	expect(first).toContain("after research or planning and before implementation");
+	expect(first).toBe("");
 	expect(first).not.toContain("Newer checkpoint");
 	expect(host.calls).not.toContainEqual(stageRemoval);
 
@@ -1121,7 +1123,7 @@ test("stable system prefix and one stage nudge after the 55% threshold", async (
 	const host = await start({ s: [measured(5499)] }, { auto: true });
 	try {
 		const firstPrefix = await host.request("s");
-		expect(firstPrefix).toContain("after research or planning and before implementation");
+		expect(firstPrefix).toBe("");
 		expect(host.messages()).toEqual([]);
 
 		// A measured jump past 60% still receives the first nudge; there is no lossy upper cap.
@@ -1139,6 +1141,19 @@ test("stable system prefix and one stage nudge after the 55% threshold", async (
 		expect(host.messages()).toEqual([]);
 		expect(host.reminders()).toHaveLength(1);
 		expect(await host.tool("context_usage", "s")).toContain("3800 left");
+	} finally {
+		await host.cleanup();
+	}
+});
+
+test("с auto системный префикс пуст, а просьба о checkpoint этапа живёт в описании compact_stage", async () => {
+	const host = await start({ s: [measured(9000)] }, { auto: true });
+	try {
+		// The compaction request carries the same system as an ordinary turn, so it reads the history from cache.
+		expect(await host.request("s")).toBe("");
+		host.setStored("s", [measured(12_000)]);
+		expect(await host.request("s")).toBe("");
+		expect(host.toolDescription("compact_stage")).toContain("after research or planning and before implementation");
 	} finally {
 		await host.cleanup();
 	}
