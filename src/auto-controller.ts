@@ -125,7 +125,7 @@ function failureMessage(status: number | undefined): string {
 
 /**
  * `background` is a summary OpenCode writes ahead of its own threshold. `summary` is the agent's own, set when the
- * compaction being prepared is the pending manual one.
+ * compaction being prepared is a pending `compact` or `compact_stage` request.
  */
 export interface CompactionAnswer {
 	readonly background: boolean;
@@ -252,12 +252,12 @@ export async function createAutoController(
 	}
 
 	/** Keeps the checkpoint in the instructions only where the hook cannot supply it, and drops an older one otherwise. */
-	async function placeCheckpoint(sessionID: string, checkpoint: string) {
+	async function placeCheckpoint(sessionID: string, key: string, checkpoint: string) {
 		if (SELF_SUMMARIZING_PROVIDERS.has(getModel(sessionID)?.providerID ?? "")) {
-			await ctx.session.instructions.entry.put({ sessionID, key: CHECKPOINT_KEY, value: checkpoint });
+			await ctx.session.instructions.entry.put({ sessionID, key, value: checkpoint });
 			return;
 		}
-		await ctx.session.instructions.entry.remove({ sessionID, key: CHECKPOINT_KEY }).catch(() => undefined);
+		await ctx.session.instructions.entry.remove({ sessionID, key }).catch(() => undefined);
 	}
 
 	async function manualPendingResult(sessionID: string, state: AutoState, checkpoint: string, fresh: boolean): Promise<string | undefined> {
@@ -329,7 +329,7 @@ export async function createAutoController(
 			// A failure of a manual request restores the automatic status it interrupted.
 			if (!replaced) state.pendingPreviousStatus = state.status === "disabled" ? "disabled" : undefined;
 			try {
-				await placeCheckpoint(sessionID, checkpoint);
+				await placeCheckpoint(sessionID, CHECKPOINT_KEY, checkpoint);
 			} catch {
 				return "Checkpoint could not be saved; the already queued compaction was not changed.";
 			}
@@ -425,7 +425,7 @@ export async function createAutoController(
 
 		if (source === "manual" && summary) {
 			try {
-				await placeCheckpoint(sessionID, summary);
+				await placeCheckpoint(sessionID, CHECKPOINT_KEY, summary);
 			} catch {
 				await failedAttempt(sessionID, state, id);
 				return "Checkpoint could not be saved; no compaction was queued.";
@@ -435,11 +435,7 @@ export async function createAutoController(
 		}
 		if (stageKey && summary) {
 			try {
-				await ctx.session.instructions.entry.put({
-					sessionID,
-					key: stageKey,
-					value: `Stage transition checkpoint: ${summary}`,
-				});
+				await placeCheckpoint(sessionID, stageKey, `Stage transition checkpoint: ${summary}`);
 			} catch {
 				await failedAttempt(sessionID, state, id);
 				return "Stage checkpoint could not be saved; no compaction was queued.";
@@ -602,7 +598,7 @@ export async function createAutoController(
 			if (!running) return { background: true };
 			const state = await stateFor(sessionID);
 			if (SELF_SUMMARIZING_PROVIDERS.has(providerID) || running.id !== state.pendingID) return { background: false };
-			if (state.pendingSource !== "manual" || !state.pendingSummary) return { background: false };
+			if (!state.pendingSummary) return { background: false };
 			state.pendingApplied = true;
 			await save(sessionID, state);
 			return { background: false, summary: state.pendingSummary, fresh: state.pendingFresh === true };
@@ -627,10 +623,13 @@ export async function createAutoController(
 		await serialized(sessionID, async () => {
 			const state = await stateFor(sessionID);
 			if (!appendEvent(state, eventID)) return;
-			// Any completed compaction makes an earlier checkpoint outdated, including one left by a previous plugin
-			// version. Only the checkpoint of a manual request that the hook did not apply is still needed.
-			if (type === "session.compaction.ended" && (state.pendingSource !== "manual" || state.pendingApplied)) {
-				await ctx.session.instructions.entry.remove({ sessionID, key: CHECKPOINT_KEY }).catch(() => undefined);
+			// Any completed compaction makes earlier checkpoints outdated, including those left by a previous plugin
+			// version. Only the checkpoint of a pending request that the hook did not apply is still needed.
+			const waiting = state.pendingSource === "manual" || state.pendingSource === "stage";
+			if (type === "session.compaction.ended" && (!waiting || state.pendingApplied)) {
+				for (const key of [CHECKPOINT_KEY, STAGE_KEY]) {
+					await ctx.session.instructions.entry.remove({ sessionID, key }).catch(() => undefined);
+				}
 			}
 			const inputID = typeof data.inputID === "string" ? data.inputID : undefined;
 			if (type === "session.compaction.started") {

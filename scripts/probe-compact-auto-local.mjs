@@ -217,7 +217,7 @@ const modelServer = createServer(async (request, response) => {
 			"(none)",
 			"",
 			"## Important Context",
-			"- The stage checkpoint is available in session instructions.",
+			"- None.",
 		].join("\n");
 		promptTokens = 700;
 	} else if (allText.includes(manualSummaryText)) {
@@ -467,10 +467,10 @@ try {
 	await writeFile(path.join(runDir, "stage-system-1.json"), systems[0], { mode: 0o600 });
 	await writeFile(path.join(runDir, "stage-system-2.json"), systems[1], { mode: 0o600 });
 	await writeFile(path.join(runDir, "model-requests.json"), JSON.stringify(modelRequests, null, 1), { mode: 0o600 });
-	// The entry is not in the system baseline yet: the server delivers it as a system update in the history.
-	const stageEntry = `Stage transition checkpoint: ${stageCheckpointText}`;
+	assert.equal(stageResult.compaction.summary, stageCheckpointText, "OpenCode did not save the stage checkpoint as the summary.");
+	assert.equal(compactionModelRequests.length, 0, "Stage compaction still asked the model for a summary.");
 	for (const body of [firstAfterStage, secondAfterStage]) {
-		assert.ok(body.messages.some((message) => messageText(message).includes(stageEntry)), "The stage checkpoint entry is missing from a post-stage request.");
+		assert.ok(!body.messages.some((message) => messageText(message).includes("Stage transition checkpoint:")), "The stage checkpoint is still duplicated in the session instructions.");
 	}
 	assert.equal(
 		JSON.stringify(secondAfterStage.messages.slice(0, firstAfterStage.messages.length)),
@@ -481,7 +481,7 @@ try {
 	const layout = (body) => body.messages.map((message, index) => `${index}:${message.role}${messageText(message).includes(stageCheckpointText) ? "*" : ""}`).join(" ");
 	console.log(`Post-stage request 1: ${layout(firstAfterStage)}`);
 	console.log(`Post-stage request 2: ${layout(secondAfterStage)}`);
-	console.log(`PASS: stage checkpoint present in both post-stage requests; system messages byte-identical, first request is a message prefix of the second (${Buffer.byteLength(systems[0])} bytes, sha256 ${createHash("sha256").update(systems[0]).digest("hex")}).`);
+	console.log(`PASS: stage checkpoint became the summary without a model request and is present in both post-stage requests; system messages byte-identical, first request is a message prefix of the second (${Buffer.byteLength(systems[0])} bytes, sha256 ${createHash("sha256").update(systems[0]).digest("hex")}).`);
 
 	await runCli(
 		["--server", serverURL, "run", "--model", "compact-sim/sim", "--format", "json", "--title", "compact-auto nudge", "Context reminder probe."],

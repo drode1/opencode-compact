@@ -717,16 +717,8 @@ test("long research defers stage compaction until idle, then carries one checkpo
 		id: compactID("session", 0, 1),
 		delivery: "queue",
 	}]]);
-	expect(host.calls).toContainEqual(["put", {
-		sessionID: "session",
-		key: "compact-auto-stage",
-		value: `Stage transition checkpoint: ${summary}`,
-	}]);
-	expect(host.calls).not.toContainEqual(["put", {
-		sessionID: "session",
-		key: "checkpoint",
-		value: summary,
-	}]);
+	expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "put")).toEqual([]);
+	expect(await host.compaction("session", compactID("session", 0, 1))).toEqual({ summary });
 
 	const duplicate = await host.tool("compact_stage", "session", { summary: "duplicate" });
 	expect(duplicate).toContain("already pending");
@@ -740,12 +732,8 @@ test("long research defers stage compaction until idle, then carries one checkpo
 		id: "evt-stage-end",
 		created: Date.now() + 1,
 		type: "session.compaction.ended",
-		data: { sessionID: "session", reason: "auto", text: "summary" },
+		data: { sessionID: "session", reason: "auto", text: summary },
 	});
-	expect(host.calls).not.toContainEqual(["remove", {
-		sessionID: "session",
-		key: "compact-auto-stage",
-	}]);
 	expect(host.calls).toContainEqual(["synthetic", {
 		sessionID: "session",
 		id: stageContinuationID("session", 1),
@@ -778,14 +766,20 @@ test("long research defers stage compaction until idle, then carries one checkpo
 	await host.cleanup();
 });
 
-test("system stays unchanged after stage compaction and the checkpoint entry is retained until manual compact", async () => {
+test("Cursor keeps the stage checkpoint in the instructions until manual compact, and system stays unchanged", async () => {
 	const host = await start({ session: [measured(100_000)] }, { auto: true });
-	await host.updateModels({ data: [{ ...model, limit: { context: 200_000 } }] });
-	await host.request("session");
+	await host.updateModels({ data: [{ ...model, providerID: "cursor", limit: { context: 200_000 } }] });
+	await host.request("session", [], "cursor");
 	host.setStored("session", [measured(130_000)]);
-	await host.request("session");
+	await host.request("session", [], "cursor");
 	await host.tool("compact_stage", "session", { summary: "Research findings; implementation next." });
 	await host.idle("session");
+	expect(host.calls).toContainEqual(["put", {
+		sessionID: "session",
+		key: "compact-auto-stage",
+		value: "Stage transition checkpoint: Research findings; implementation next.",
+	}]);
+	expect(await host.compaction("session", compactID("session", 0, 1), "cursor")).toBeUndefined();
 	const startedAt = Date.now();
 	await host.emit({
 		id: "evt-stable-start",
@@ -804,10 +798,9 @@ test("system stays unchanged after stage compaction and the checkpoint entry is 
 		measured(2000, startedAt + 2),
 	]);
 	const stageRemoval = ["remove", { sessionID: "session", key: "compact-auto-stage" }];
-	const first = await host.request("session");
-	expect(await host.request("session")).toBe(first);
+	const first = await host.request("session", [], "cursor");
+	expect(await host.request("session", [], "cursor")).toBe(first);
 	expect(first).toBe("");
-	expect(first).not.toContain("Newer checkpoint");
 	expect(host.calls).not.toContainEqual(stageRemoval);
 
 	expect(await host.tool("compact", "session", { summary: "Newer checkpoint" })).toStartWith("Compaction queued");
@@ -1305,7 +1298,7 @@ test("a manual summary survives a plugin reload before its compaction runs", asy
 	await second.cleanup();
 });
 
-test("idle and stage compactions keep OpenCode's own summary and wait for the end of the turn", async () => {
+test("idle compaction keeps OpenCode's own summary, a stage one uses the agent's, and both wait for the end of the turn", async () => {
 	for (const source of ["idle", "stage"]) {
 		const host = await start({ session: [measured(1000)] }, { auto: true });
 		const id = compactID("session", 0, 1);
@@ -1315,7 +1308,7 @@ test("idle and stage compactions keep OpenCode's own summary and wait for the en
 		if (source === "stage") expect(await host.tool("compact_stage", "session", { summary: "Stage text" })).toContain("accepted");
 		await host.idle("session");
 		expect(host.calls).toContainEqual(["compact", { sessionID: "session", id, delivery: "queue" }]);
-		expect(await host.compaction("session", id)).toBeUndefined();
+		expect(await host.compaction("session", id)).toEqual(source === "stage" ? { summary: "Stage text" } : undefined);
 		await host.cleanup();
 	}
 });
