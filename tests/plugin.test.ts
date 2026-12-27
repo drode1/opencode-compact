@@ -1189,8 +1189,7 @@ test("the agent's summary becomes the compaction only for the plugin's own manua
 	expect(await host.compaction("session", "msg_native")).toBeUndefined();
 
 	await host.tool("compact", "session", { summary: "Goal, findings, next step" });
-	// A background summary has no running record; a native compaction runs under its own ID.
-	expect(await host.compaction("session")).toBeUndefined();
+	// A native compaction runs under its own ID.
 	expect(await host.compaction("session", "msg_native")).toBeUndefined();
 	expect(await host.compaction("other", id)).toBeUndefined();
 
@@ -1201,6 +1200,21 @@ test("the agent's summary becomes the compaction only for the plugin's own manua
 	expect(await host.compaction("session", id)).toBeUndefined();
 	expect(checkpointCalls(host)).not.toContain("put");
 	await host.cleanup();
+});
+
+test("background summaries are declined, so OpenCode never holds one in place of the agent's text", async () => {
+	const host = await start({ session: [measured(3000)] });
+	await host.request("session");
+	await expect(host.compaction("session")).rejects.toThrow("declined a background summary");
+	await host.tool("compact", "session", { summary: "Agent text" });
+	await expect(host.compaction("session")).rejects.toThrow("declined a background summary");
+	expect(await host.compaction("session", compactID("session", 0, 1))).toEqual({ summary: "Agent text" });
+	await host.cleanup();
+
+	// Without the history the plugin cannot tell a background summary from a real compaction, so it stays out.
+	const unreadable = await start({}, { contextFails: true });
+	expect(await unreadable.compaction("session")).toBeUndefined();
+	await unreadable.cleanup();
 });
 
 test("the hook answers even when OpenCode calls it before the start event arrives", async () => {

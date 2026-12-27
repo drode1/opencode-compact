@@ -71,7 +71,10 @@ const plugin: Plugin.Plugin = {
 		});
 
 		const compactionRegistration = await ctx.session.hook("compaction", async (event) => {
-			const summary = await auto.summaryFor(event.sessionID, event.model.providerID);
+			const { background, summary } = await auto.onCompaction(event.sessionID, event.model.providerID);
+			// OpenCode would use a held background summary without asking again, in place of the agent's own. Rejecting
+			// fails only that background attempt, before its model request; OpenCode gives up after two per compaction.
+			if (background) throw new Error("opencode-compact declined a background summary: the agent writes its own");
 			// With a result OpenCode skips its own summary request and still keeps the recent messages beside it.
 			if (summary) event.result = { summary };
 		});

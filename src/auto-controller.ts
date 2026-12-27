@@ -119,6 +119,15 @@ function failureMessage(status: number | undefined): string {
 			: `Compaction request failed (HTTP ${status}); it was not treated as accepted.`;
 }
 
+/**
+ * `background` is a summary OpenCode writes ahead of its own threshold. `summary` is the agent's own, set when the
+ * compaction being prepared is the pending manual one.
+ */
+export interface CompactionAnswer {
+	readonly background: boolean;
+	readonly summary?: string;
+}
+
 export interface AutoController {
 	readonly enabled: boolean;
 	onIdle(sessionID: string, hasBackground: boolean): Promise<void>;
@@ -127,8 +136,8 @@ export interface AutoController {
 	onContext(sessionID: string, messages: readonly StoredMessage[], window?: number): Promise<{ used?: number; stageNudge?: string }>;
 	manual(sessionID: string, input: unknown): Promise<string>;
 	stage(sessionID: string, input: unknown): Promise<string>;
-	/** The agent's own summary, when the compaction being prepared is the pending manual one. */
-	summaryFor(sessionID: string, providerID: string): Promise<string | undefined>;
+	/** What to answer to OpenCode's compaction hook. */
+	onCompaction(sessionID: string, providerID: string): Promise<CompactionAnswer>;
 	status(sessionID: string): Promise<string>;
 }
 
@@ -556,19 +565,24 @@ export async function createAutoController(
 		});
 	}
 
-	async function summaryFor(sessionID: string, providerID: string): Promise<string | undefined> {
-		if (SELF_SUMMARIZING_PROVIDERS.has(providerID)) return undefined;
+	async function onCompaction(sessionID: string, providerID: string): Promise<CompactionAnswer> {
 		return serialized(sessionID, async () => {
-			const state = await stateFor(sessionID);
-			if (state.pendingSource !== "manual" || !state.pendingID || !state.pendingSummary) return undefined;
-			// The hook also runs for native and background summaries and does not name its request. OpenCode records a
-			// requested compaction under the request's ID before it calls the hook, so that record tells them apart.
-			const messages = (await ctx.session.context({ sessionID }).catch(() => [])) as readonly StoredMessage[];
+			// The hook does not name its request. OpenCode records a compaction as running before it calls the hook, a
+			// requested one under the request's ID, and records nothing for a background summary.
+			let messages: readonly StoredMessage[];
+			try {
+				messages = (await ctx.session.context({ sessionID })) as readonly StoredMessage[];
+			} catch {
+				return { background: false };
+			}
 			const running = messages.filter((message) => message.type === "compaction" && message.status === "running").at(-1);
-			if (running?.id !== state.pendingID) return undefined;
+			if (!running) return { background: true };
+			const state = await stateFor(sessionID);
+			if (SELF_SUMMARIZING_PROVIDERS.has(providerID) || running.id !== state.pendingID) return { background: false };
+			if (state.pendingSource !== "manual" || !state.pendingSummary) return { background: false };
 			state.pendingApplied = true;
 			await save(sessionID, state);
-			return state.pendingSummary;
+			return { background: false, summary: state.pendingSummary };
 		});
 	}
 
@@ -783,5 +797,5 @@ export async function createAutoController(
 		});
 	}
 
-	return { enabled, onIdle, onEvent, eventLost, onContext, manual, stage, summaryFor, status };
+	return { enabled, onIdle, onEvent, eventLost, onContext, manual, stage, onCompaction, status };
 }
