@@ -59,6 +59,8 @@ const CHECKPOINT_KEY = "checkpoint";
 const SELF_SUMMARIZING_PROVIDERS = new Set(["cursor"]);
 const failureNotice =
 	"Compaction failed or was cancelled; your summary was not applied and the older context is still in place. Check the current session state before continuing.";
+/** Attempts since the last completed compaction after which a failure no longer resumes the task by itself. */
+const MAX_RESUMED_FAILURES = 3;
 const EVENT_FAILURE_KEY = `${STATE_PREFIX}events-unavailable`;
 const initialState = (): AutoState => ({
 	version: 1,
@@ -626,7 +628,7 @@ export async function createAutoController(
 			return;
 		}
 		let stageContinuation: { id: string; summary: string } | undefined;
-		let failedRequest: string | undefined;
+		let failedRequest: { id: string; resume: boolean } | undefined;
 		await serialized(sessionID, async () => {
 			const state = await stateFor(sessionID);
 			if (!appendEvent(state, eventID)) return;
@@ -668,7 +670,10 @@ export async function createAutoController(
 			}
 			if (type === "session.compaction.failed") {
 				if (state.pendingID && inputID === state.pendingID) {
-					if (state.pendingSource !== "idle") failedRequest = state.pendingID;
+					if (state.pendingSource !== "idle") {
+						const cancelled = record(data.error) && data.error.type === "aborted";
+						failedRequest = { id: state.pendingID, resume: !cancelled && state.attempt <= MAX_RESUMED_FAILURES };
+					}
 					await failedAttempt(sessionID, state, state.pendingID, record(data.error) ? httpStatus(data.error) : undefined);
 					return;
 				}
@@ -779,16 +784,16 @@ export async function createAutoController(
 			await save(sessionID, state);
 		});
 		if (failedRequest) {
-			// The agent was told that its summary would replace the context. Without a wake-up the notice joins the current
-			// turn, or the next one when the user stopped this one.
+			// The agent was told that its summary would replace the context and the task would go on. A plugin error in the
+			// compaction ends OpenCode's turn, so the notice resumes it. A turn the user stopped stays stopped.
 			await ctx.session
 				.synthetic({
 					sessionID,
-					id: `${failedRequest}_failed`,
+					id: `${failedRequest.id}_failed`,
 					text: failureNotice,
 					description: "Compaction failed",
 					delivery: "steer",
-					resume: false,
+					resume: failedRequest.resume,
 				})
 				.catch(() => console.warn("compact: unable to report a failed compaction"));
 		}

@@ -1235,7 +1235,7 @@ test("fresh drops the recent messages, and the newest call decides", async () =>
 	await host.cleanup();
 });
 
-test("the agent learns that its compaction failed, without waking a stopped session", async () => {
+test("the agent learns that its compaction was cancelled, without waking a stopped session", async () => {
 	for (const source of ["manual", "stage", "idle"]) {
 		const host = await start({ session: [measured(1000)] }, { auto: true });
 		const id = compactID("session", 0, 1);
@@ -1258,6 +1258,24 @@ test("the agent learns that its compaction failed, without waking a stopped sess
 		expect(await host.tool("compact", "session", { summary: "Again" })).toStartWith("Compaction queued");
 		await host.cleanup();
 	}
+});
+
+test("the task goes on after a failed compaction, three times at most", async () => {
+	const host = await start({ session: [measured(3000)] });
+	await host.request("session");
+	const resumed: boolean[] = [];
+	for (let attempt = 1; attempt <= 4; attempt++) {
+		const id = compactID("session", 0, attempt);
+		const at = Date.now();
+		await host.tool("compact", "session", { summary: `Text ${attempt}` });
+		await host.emit({ id: `start-${attempt}`, created: at, type: "session.compaction.started", data: { sessionID: "session", reason: "manual", inputID: id } });
+		await host.emit({ id: `fail-${attempt}`, created: at + 1, type: "session.compaction.failed", data: { sessionID: "session", reason: "manual", inputID: id, error: { type: "compaction.failed", message: "broken" } } });
+		await host.tool("context_usage", "session");
+		const notice = (host.calls as [string, any][]).find(([name, input]) => name === "synthetic" && input.id === `${id}_failed`);
+		resumed.push(notice?.[1].resume);
+	}
+	expect(resumed).toEqual([true, true, true, false]);
+	await host.cleanup();
 });
 
 test("background summaries are declined, so OpenCode never holds one in place of the agent's text", async () => {
