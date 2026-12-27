@@ -1,5 +1,6 @@
 /** Fields read from a stored session message (`ctx.session.context`). */
 export interface StoredMessage {
+	readonly id?: string;
 	readonly type: string;
 	readonly time: { readonly created: number };
 	readonly status?: string;

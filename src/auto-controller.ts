@@ -22,6 +22,8 @@ interface AutoState {
 	pendingID?: string;
 	pendingSource?: Source;
 	pendingSummary?: string;
+	/** The compaction hook returned `pendingSummary`, so OpenCode saved it as the summary. */
+	pendingApplied?: boolean;
 	pendingPreviousStatus?: Status;
 	pendingUsed?: number;
 	pendingWindow?: number;
@@ -46,6 +48,13 @@ interface Measurement {
 
 const STATE_PREFIX = "compact-auto:v1:";
 const STAGE_KEY = "compact-auto-stage";
+const CHECKPOINT_KEY = "checkpoint";
+/**
+ * Cursor keeps the conversation on its side and answers the compaction hook with its own summary, which shortens
+ * that conversation too. A summary from here would replace only OpenCode's copy, so the checkpoint goes to the
+ * session instructions instead.
+ */
+const SELF_SUMMARIZING_PROVIDERS = new Set(["cursor"]);
 const EVENT_FAILURE_KEY = `${STATE_PREFIX}events-unavailable`;
 const initialState = (): AutoState => ({
 	version: 1,
@@ -118,6 +127,8 @@ export interface AutoController {
 	onContext(sessionID: string, messages: readonly StoredMessage[], window?: number): Promise<{ used?: number; stageNudge?: string }>;
 	manual(sessionID: string, input: unknown): Promise<string>;
 	stage(sessionID: string, input: unknown): Promise<string>;
+	/** The agent's own summary, when the compaction being prepared is the pending manual one. */
+	summaryFor(sessionID: string, providerID: string): Promise<string | undefined>;
 	status(sessionID: string): Promise<string>;
 }
 
@@ -208,6 +219,7 @@ export async function createAutoController(
 		state.pendingID = undefined;
 		state.pendingSource = undefined;
 		state.pendingSummary = undefined;
+		state.pendingApplied = undefined;
 		state.pendingPreviousStatus = undefined;
 		state.pendingUsed = undefined;
 		state.pendingWindow = undefined;
@@ -222,6 +234,15 @@ export async function createAutoController(
 		state.activeReason = undefined;
 		state.activeAt = undefined;
 		state.activeOwned = false;
+	}
+
+	/** Keeps the checkpoint in the instructions only where the hook cannot supply it, and drops an older one otherwise. */
+	async function placeCheckpoint(sessionID: string, checkpoint: string) {
+		if (SELF_SUMMARIZING_PROVIDERS.has(getModel(sessionID)?.providerID ?? "")) {
+			await ctx.session.instructions.entry.put({ sessionID, key: CHECKPOINT_KEY, value: checkpoint });
+			return;
+		}
+		await ctx.session.instructions.entry.remove({ sessionID, key: CHECKPOINT_KEY }).catch(() => undefined);
 	}
 
 	async function manualPendingResult(sessionID: string, state: AutoState, checkpoint: string): Promise<string | undefined> {
@@ -291,12 +312,13 @@ export async function createAutoController(
 
 		if (state.pendingID) {
 			try {
-				await ctx.session.instructions.entry.put({ sessionID, key: "checkpoint", value: checkpoint });
+				await placeCheckpoint(sessionID, checkpoint);
 			} catch {
 				return "Checkpoint could not be saved; the already queued compaction was not changed.";
 			}
 			state.pendingSource = "manual";
 			state.pendingSummary = checkpoint;
+			state.pendingApplied = undefined;
 			state.pendingStageKey = undefined;
 			state.stageSignal = undefined;
 			await save(sessionID, state);
@@ -355,7 +377,8 @@ export async function createAutoController(
 		if (state.status !== "disabled") state.status = "pending";
 		state.pendingID = id;
 		state.pendingSource = source;
-		state.pendingSummary = source === "stage" ? summary : undefined;
+		state.pendingSummary = summary;
+		state.pendingApplied = undefined;
 		state.pendingPreviousStatus = source === "manual" ? previousStatus : undefined;
 		state.pendingUsed = usage?.used;
 		state.pendingWindow = usage?.window;
@@ -371,7 +394,7 @@ export async function createAutoController(
 
 		if (source === "manual" && summary) {
 			try {
-				await ctx.session.instructions.entry.put({ sessionID, key: "checkpoint", value: summary });
+				await placeCheckpoint(sessionID, summary);
 			} catch {
 				await failedAttempt(sessionID, state, id);
 				return "Checkpoint could not be saved; no compaction was queued.";
@@ -393,13 +416,16 @@ export async function createAutoController(
 		}
 
 		try {
-			const admitted = await ctx.session.compact({ sessionID, id, delivery: "queue" });
+			// Automatic compaction waits for the turn to end. The agent asked for the manual one and continues from its
+			// summary, so it runs at the next step, after the tools of the current step have finished.
+			const admitted = await ctx.session.compact({ sessionID, id, delivery: source === "manual" ? "steer" : "queue" });
 			if (admitted.id !== id) {
 				await failedAttempt(sessionID, state, id);
 				return "Compaction API returned an unexpected ID; the request was not treated as accepted.";
 			}
 			const measured = usage?.used !== undefined && usage.window !== undefined ? `; measured ${usage.used}/${usage.window} tokens` : "";
-			return `Compaction queued (${id}, ${source}${measured}).`;
+			const effect = source === "manual" ? " It runs before your next response; then continue the same task." : "";
+			return `Compaction queued (${id}, ${source}${measured}).${effect}`;
 		} catch (error) {
 			await failedAttempt(sessionID, state, id, httpStatus(error));
 			return `${failureMessage(httpStatus(error))} Automatic retries wait for at least 5% more measured usage.`;
@@ -530,6 +556,22 @@ export async function createAutoController(
 		});
 	}
 
+	async function summaryFor(sessionID: string, providerID: string): Promise<string | undefined> {
+		if (SELF_SUMMARIZING_PROVIDERS.has(providerID)) return undefined;
+		return serialized(sessionID, async () => {
+			const state = await stateFor(sessionID);
+			if (state.pendingSource !== "manual" || !state.pendingID || !state.pendingSummary) return undefined;
+			// The hook also runs for native and background summaries and does not name its request. OpenCode records a
+			// requested compaction under the request's ID before it calls the hook, so that record tells them apart.
+			const messages = (await ctx.session.context({ sessionID }).catch(() => [])) as readonly StoredMessage[];
+			const running = messages.filter((message) => message.type === "compaction" && message.status === "running").at(-1);
+			if (running?.id !== state.pendingID) return undefined;
+			state.pendingApplied = true;
+			await save(sessionID, state);
+			return state.pendingSummary;
+		});
+	}
+
 	async function onEvent(event: unknown) {
 		if (!record(event) || typeof event.type !== "string") return;
 		const data = event.data;
@@ -547,6 +589,11 @@ export async function createAutoController(
 		await serialized(sessionID, async () => {
 			const state = await stateFor(sessionID);
 			if (!appendEvent(state, eventID)) return;
+			// Any completed compaction makes an earlier checkpoint outdated, including one left by a previous plugin
+			// version. Only the checkpoint of a manual request that the hook did not apply is still needed.
+			if (type === "session.compaction.ended" && (state.pendingSource !== "manual" || state.pendingApplied)) {
+				await ctx.session.instructions.entry.remove({ sessionID, key: CHECKPOINT_KEY }).catch(() => undefined);
+			}
 			const inputID = typeof data.inputID === "string" ? data.inputID : undefined;
 			if (type === "session.compaction.started") {
 				state.stageSignal = undefined;
@@ -736,5 +783,5 @@ export async function createAutoController(
 		});
 	}
 
-	return { enabled, onIdle, onEvent, eventLost, onContext, manual, stage, status };
+	return { enabled, onIdle, onEvent, eventLost, onContext, manual, stage, summaryFor, status };
 }

@@ -144,6 +144,8 @@ function messageText(message) {
 let stageInvoked = false;
 const stageCheckpointText = "Goal: move from research to implementation. Findings: isolated local harness. Files: plugin source and tests. Decisions: preserve queued compaction. Next: continue implementation.";
 const stageFollowUp = "Second stage follow-up: continue the implementation.";
+const manualSummaryText = "Goal: finish the manual probe. Findings: agent-written summary. Next: continue after compact.";
+const manualRequests = [];
 const checkpointRequests = [];
 const compactionModelRequests = [];
 const usageObservations = [];
@@ -218,6 +220,18 @@ const modelServer = createServer(async (request, response) => {
 			"- The stage checkpoint is available in session instructions.",
 		].join("\n");
 		promptTokens = 700;
+	} else if (allText.includes(manualSummaryText)) {
+		manualRequests.push({ kind: "continuation", request: modelRequests.length });
+		content = "Manual probe continued from the agent's summary.";
+		promptTokens = 20_000;
+	} else if (userText.includes("Manual compact probe") && availableTools.includes("compact")) {
+		manualRequests.push({ kind: "tool", request: modelRequests.length });
+		toolCalls = [{
+			id: "call_manual_compact",
+			type: "function",
+			function: { name: "compact", arguments: JSON.stringify({ summary: manualSummaryText }) },
+		}];
+		content = "";
 	} else if (userText.includes("Context reminder probe")) {
 		promptTokens = 112_000;
 		if (++nudgeStep <= 2) {
@@ -480,6 +494,27 @@ try {
 	assert.equal(reminders.length, 1, "Expected one synthetic reminder in history");
 	assert.equal(reminders[0].role, "user");
 	console.log("PASS: one synthetic reminder during a multi-step turn, stable system prefix.");
+
+	const manualCompactionsBefore = compactionModelRequests.length;
+	const manualOutput = await runCli(
+		["--server", serverURL, "run", "--model", "compact-sim/sim", "--format", "json", "--title", "compact-auto manual probe", "Manual compact probe."],
+		path.join(runDir, "manual-run.log"),
+	);
+	const manualSessionsResponse = api(serverURL, "GET", "/api/session");
+	const manualSessions = Array.isArray(manualSessionsResponse) ? manualSessionsResponse : manualSessionsResponse?.data;
+	const manualSession = manualSessions?.find((session) => session.title === "compact-auto manual probe");
+	assert.ok(manualSession?.id, "Isolated manual session was not created.");
+	const manualResult = await waitForCompaction(serverURL, manualSession.id);
+	assert.equal(manualResult.compaction?.status, "completed", `Manual compaction did not complete: ${JSON.stringify(manualResult.compaction)}; output ${manualOutput.slice(-1200)}`);
+	assert.equal(manualResult.compaction.summary, manualSummaryText, "OpenCode did not save the agent's text as the summary.");
+	assert.equal(compactionModelRequests.length, manualCompactionsBefore, "Manual compaction still asked the model for a summary.");
+	assert.deepEqual(manualRequests.map((entry) => entry.kind), ["tool", "continuation"], "The turn did not continue once, right after the compaction.");
+	assert.ok(
+		!modelRequests[manualRequests[1].request - 1].messages.some((message) => messageText(message).includes('<context key="checkpoint">')),
+		"The manual checkpoint is still duplicated in the session instructions.",
+	);
+	console.log("PASS: compact ran mid-turn, saved the agent's text as the summary without a model request, and the same turn continued from it.");
+
 	const idleOutput = await runCli(
 		["--server", serverURL, "run", "--model", "compact-sim/sim", "--format", "json", "--title", "compact-auto idle probe", "Idle threshold probe."],
 		path.join(runDir, "idle-run.log"),

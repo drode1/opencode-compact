@@ -70,6 +70,12 @@ const plugin: Plugin.Plugin = {
 			}
 		});
 
+		const compactionRegistration = await ctx.session.hook("compaction", async (event) => {
+			const summary = await auto.summaryFor(event.sessionID, event.model.providerID);
+			// With a result OpenCode skips its own summary request and still keeps the recent messages beside it.
+			if (summary) event.result = { summary };
+		});
+
 		const idleRegistration = auto.enabled
 			? await ctx.session.hook("experimental.idle", async (event) => {
 					const ownShellOrCodemode = event.background.some(
@@ -97,7 +103,7 @@ const plugin: Plugin.Plugin = {
 			editor.add({
 				name: "compact",
 				description:
-					"Manually compact at a stage boundary. Include the goal, findings, files, decisions, constraints and next step in the checkpoint. This manual action is not subject to auto thresholds.",
+					"Replace older context with your summary at a stage boundary and continue the task from it. It takes effect before your next response. The summary is what remains of the older context, so include the goal, findings, files, decisions, constraints and next step. This manual action is not subject to auto thresholds.",
 				input: {
 					type: "object",
 					properties: {
@@ -144,6 +150,7 @@ const plugin: Plugin.Plugin = {
 		return async () => {
 			controller.abort();
 			await registration.dispose();
+			await compactionRegistration.dispose();
 			await idleRegistration?.dispose();
 			await tools.dispose();
 			await eventTask;
