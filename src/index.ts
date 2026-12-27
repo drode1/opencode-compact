@@ -4,7 +4,7 @@ import { contextLine } from "./context-usage.js";
 import { modelWindow, type ModelList, type StoredMessage } from "./usage-source.js";
 
 const stageNudge =
-	"Measured context usage has reached at least 55% of the current window. When research or planning is complete and implementation is next, call compact_stage({summary}) with a concise checkpoint of the goal, findings, decisions, files, constraints and next step. Otherwise continue the current work; this reminder does not itself compact or interrupt.";
+	"Measured context usage has reached at least 55% of the current window. If a milestone is complete or stale output has piled up, call compact({summary}) with the goal, findings, decisions, files, constraints and next step, then continue. Otherwise continue the current work; this reminder does not itself compact or interrupt.";
 
 interface Snapshot {
 	used?: number;
@@ -55,7 +55,7 @@ const plugin: Plugin.Plugin = {
 				started,
 				model: { providerID: event.model.providerID, id: event.model.id },
 			});
-			// The stage instruction lives in compact_stage's description: an extra system part
+			// The instructions on when to compact live in the tool descriptions: an extra system part
 			// would differ from OpenCode's compaction request and miss the history cache.
 			if (auto.enabled) {
 				if (nudgeID) {
@@ -107,7 +107,7 @@ const plugin: Plugin.Plugin = {
 			editor.add({
 				name: "compact",
 				description:
-					"Replace older context with your summary at a stage boundary and continue the task from it. It takes effect before your next response. The summary is what remains of the older context, so include the goal, findings, files, decisions, constraints and next step. This manual action is not subject to auto thresholds.",
+					"Replace older context with your summary and continue the task from it. It takes effect before your next response. Call it after every completed milestone, such as planning before implementation or implementation before testing, when stale tool output piles up, and before switching to another task; do not wait for the context to fill up. Call it by itself, without other tools in the same step. The summary is what remains of the older context, so include the goal, findings, files, decisions, constraints and next step. A newer call replaces a summary that is still waiting. This action is not subject to auto thresholds.",
 				input: {
 					type: "object",
 					properties: {
@@ -138,7 +138,7 @@ const plugin: Plugin.Plugin = {
 				editor.add({
 					name: "compact_stage",
 					description:
-						"Call this at the boundary after research or planning and before implementation, or at another stage boundary, with a concise checkpoint of the goal, findings, decisions, files, constraints and next step. Compaction is deferred until the session is idle; do not interrupt active work. It requires at least 30% measured usage and 15% growth since the first measurement of this session or after the last completed compaction.",
+						"The deferred variant of compact, for a stage boundary where the current turn must finish first; otherwise prefer compact. Pass a concise checkpoint of the goal, findings, decisions, files, constraints and next step: it becomes the summary. Compaction waits until the session is idle, then the task continues from the checkpoint. It requires at least 30% measured usage and 15% growth since the first measurement of this session or after the last completed compaction.",
 					input: {
 						type: "object",
 						properties: {

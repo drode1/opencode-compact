@@ -251,9 +251,15 @@ export async function createAutoController(
 		state.activeOwned = false;
 	}
 
+	const selfSummarizing = (sessionID: string) => SELF_SUMMARIZING_PROVIDERS.has(getModel(sessionID)?.providerID ?? "");
+	const providerNote = (sessionID: string) =>
+		selfSummarizing(sessionID)
+			? " This model's provider writes the summary itself; yours stays in the session instructions until the next completed compaction."
+			: "";
+
 	/** Keeps the checkpoint in the instructions only where the hook cannot supply it, and drops an older one otherwise. */
 	async function placeCheckpoint(sessionID: string, key: string, checkpoint: string) {
-		if (SELF_SUMMARIZING_PROVIDERS.has(getModel(sessionID)?.providerID ?? "")) {
+		if (selfSummarizing(sessionID)) {
 			await ctx.session.instructions.entry.put({ sessionID, key, value: checkpoint });
 			return;
 		}
@@ -348,9 +354,10 @@ export async function createAutoController(
 				await failedAttempt(sessionID, state, id, httpStatus(error));
 				return failureMessage(httpStatus(error));
 			}
-			return replaced
+			const replacement = replaced
 				? `The earlier pending summary was replaced (${id}). Compaction runs before your next response; then continue the same task.`
 				: `Your summary replaced the one of the pending automatic compaction (${id}). It runs when the current turn ends at the latest; continue the same task.`;
+			return replacement + providerNote(sessionID);
 		}
 
 		clearActive(state);
@@ -451,7 +458,7 @@ export async function createAutoController(
 				return "Compaction API returned an unexpected ID; the request was not treated as accepted.";
 			}
 			const measured = usage?.used !== undefined && usage.window !== undefined ? `; measured ${usage.used}/${usage.window} tokens` : "";
-			const effect = source === "manual" ? " It runs before your next response; then continue the same task." : "";
+			const effect = source === "manual" ? ` It runs before your next response; then continue the same task.${providerNote(sessionID)}` : "";
 			return `Compaction queued (${id}, ${source}${measured}).${effect}`;
 		} catch (error) {
 			await failedAttempt(sessionID, state, id, httpStatus(error));

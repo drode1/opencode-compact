@@ -1151,14 +1151,15 @@ test("stable system prefix and one stage nudge after the 55% threshold", async (
 	}
 });
 
-test("с auto системный префикс пуст, а просьба о checkpoint этапа живёт в описании compact_stage", async () => {
+test("с auto системный префикс пуст, а указания о том, когда сжимать, живут в описаниях инструментов", async () => {
 	const host = await start({ s: [measured(9000)] }, { auto: true });
 	try {
 		// The compaction request carries the same system as an ordinary turn, so it reads the history from cache.
 		expect(await host.request("s")).toBe("");
 		host.setStored("s", [measured(12_000)]);
 		expect(await host.request("s")).toBe("");
-		expect(host.toolDescription("compact_stage")).toContain("after research or planning and before implementation");
+		expect(host.toolDescription("compact")).toContain("after every completed milestone");
+		expect(host.toolDescription("compact_stage")).toContain("otherwise prefer compact");
 	} finally {
 		await host.cleanup();
 	}
@@ -1332,7 +1333,7 @@ test("Cursor writes its own summary, so the checkpoint stays in the instructions
 	const id = compactID("session", 0, 1);
 	const now = Date.now();
 	await host.request("session", [], "cursor");
-	await host.tool("compact", "session", { summary: "Cursor checkpoint" });
+	expect(await host.tool("compact", "session", { summary: "Cursor checkpoint" })).toContain("provider writes the summary itself");
 	expect(host.calls).toContainEqual(["put", { sessionID: "session", key: "checkpoint", value: "Cursor checkpoint" }]);
 	const own = manualEvents(host, id, now);
 	await own.start();
