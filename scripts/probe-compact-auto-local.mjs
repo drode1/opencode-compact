@@ -148,6 +148,30 @@ const manualSummaryText = "Goal: finish the manual probe. Findings: agent-writte
 const manualRequests = [];
 const checkpointRequests = [];
 const compactionModelRequests = [];
+const toolCall = (id, name, input) => ({ id, type: "function", function: { name, arguments: JSON.stringify(input) } });
+const compactCall = (id, input) => toolCall(id, "compact", input);
+/** Each scenario is found by its tag, which stays in the prompt or in the summary that replaces it. `steps` are the model's replies. */
+const compactScenarios = {
+	"[replace-probe]": {
+		steps: [
+			{ toolCalls: [compactCall("call_replace_1", { summary: "[replace-probe] First text." }), compactCall("call_replace_2", { summary: "[replace-probe] Second text." })] },
+		],
+	},
+	"[failure-probe]": { steps: [{ toolCalls: [compactCall("call_failure", { summary: "[failure-probe] REJECT this compaction." })] }] },
+	"[cancel-probe]": { steps: [{ toolCalls: [compactCall("call_cancel", { summary: "[cancel-probe] HOLD this compaction." })] }] },
+	"[fresh-probe]": { steps: [{ toolCalls: [compactCall("call_fresh", { summary: "[fresh-probe] HOLD this compaction.", fresh: true })] }] },
+	"[tail-probe]": { steps: [{ content: "First part done." }, { toolCalls: [compactCall("call_tail", { summary: "[tail-probe] Agent text." })] }] },
+	"[background-probe]": {
+		steps: [
+			// OpenCode counts its lead from the first measured response, so a session that opens large starts no background summary.
+			{ promptTokens: 20_000, toolCalls: [toolCall("call_background_0", "execute", { code: "return 0" })] },
+			{ promptTokens: 130_000, toolCalls: [toolCall("call_background_1", "execute", { code: "return 1" })] },
+			{ promptTokens: 131_000, delay: 3_000, toolCalls: [toolCall("call_background_2", "execute", { code: "return 2" })] },
+			{ promptTokens: 132_000, delay: 1_000, toolCalls: [compactCall("call_background_3", { summary: "[background-probe] Agent text." })] },
+		],
+	},
+};
+const scenarioRequests = Object.fromEntries(Object.keys(compactScenarios).map((tag) => [tag, []]));
 const usageObservations = [];
 const modelServer = createServer(async (request, response) => {
 	if (request.method !== "POST" || !request.url?.endsWith("/chat/completions")) {
@@ -179,6 +203,9 @@ const modelServer = createServer(async (request, response) => {
 			if (message.content.includes("Queue message B") && !queueRequestOrder.includes("B")) queueRequestOrder.push("B");
 		}
 	}
+	const scenarioTag = Object.keys(compactScenarios).find((tag) => allText.includes(tag));
+	const scenarioStep = scenarioTag && !compactionTurn ? compactScenarios[scenarioTag].steps[scenarioRequests[scenarioTag].push(body) - 1] : undefined;
+	if (scenarioStep?.delay) await new Promise((resolve) => setTimeout(resolve, scenarioStep.delay));
 	if (compactionTurn) {
 		compactionModelRequests.push(modelRequests.length);
 		await new Promise((resolve) => setTimeout(resolve, 1_200));
@@ -220,6 +247,10 @@ const modelServer = createServer(async (request, response) => {
 			"- None.",
 		].join("\n");
 		promptTokens = 700;
+	} else if (scenarioTag) {
+		content = scenarioStep ? (scenarioStep.content ?? "") : "Scenario continued.";
+		toolCalls = scenarioStep?.toolCalls;
+		promptTokens = scenarioStep?.promptTokens ?? 20_000;
 	} else if (allText.includes(manualSummaryText)) {
 		manualRequests.push({ kind: "continuation", request: modelRequests.length });
 		content = "Manual probe continued from the agent's summary.";
@@ -379,12 +410,17 @@ try {
 		'  async setup(ctx) {',
 		'    const output = ctx.options.output;',
 		'    await appendFile(output, "registered\\n", { mode: 0o600 });',
+		'    const compaction = await ctx.session.hook("compaction", async (event) => {',
+		'      const summary = event.result?.summary ?? "";',
+		'      if (summary.includes("HOLD")) await new Promise((resolve) => setTimeout(resolve, 4000));',
+		'      if (summary.includes("REJECT")) throw new Error("rejected by the probe");',
+		'    });',
 		'    try {',
 		'      const registration = await ctx.session.hook("experimental.step", async (event) => {',
 		'        await appendFile(output, JSON.stringify({ type: "event", keys: Object.keys(event) }) + "\\n", { mode: 0o600 });',
 		'      });',
 		'      await appendFile(output, "accepted\\n", { mode: 0o600 });',
-		'      return async () => registration.dispose();',
+		'      return async () => { await registration.dispose(); await compaction.dispose(); };',
 		'    } catch (error) {',
 		'      await appendFile(output, "error: " + String(error) + "\\n", { mode: 0o600 });',
 		'    }',
@@ -514,6 +550,90 @@ try {
 		"The manual checkpoint is still duplicated in the session instructions.",
 	);
 	console.log("PASS: compact ran mid-turn, saved the agent's text as the summary without a model request, and the same turn continued from it.");
+
+	const scenarioPrompt = "Do the first part of the scenario.";
+	const startScenario = (tag) =>
+		runCli(
+			["--server", serverURL, "run", "--model", "compact-sim/sim", "--format", "json", "--title", tag, `${tag} ${scenarioPrompt}`],
+			path.join(runDir, `scenario-${tag.replace(/\W/g, "")}.log`),
+		).then((output) => ({ output }), (error) => ({ error }));
+	const scenarioSession = async (tag) => {
+		const deadline = Date.now() + 15_000;
+		while (Date.now() < deadline) {
+			const response = api(serverURL, "GET", "/api/session");
+			const found = (Array.isArray(response) ? response : response?.data)?.find((session) => session.title === tag);
+			if (found) return found.id;
+			await new Promise((resolve) => setTimeout(resolve, 50));
+		}
+		throw new Error(`Session of ${tag} was not created.`);
+	};
+	const failureText = "Compaction failed or was cancelled";
+	const bodyText = (body) => body.messages.map(messageText).join("\n");
+	const compactionsOf = async (sessionID) => (await waitForCompaction(serverURL, sessionID)).messages.filter((message) => message.type === "compaction");
+	const requestsBeforeScenarios = compactionModelRequests.length;
+
+	await startScenario("[replace-probe]");
+	const replaced = await compactionsOf(await scenarioSession("[replace-probe]"));
+	assert.deepEqual(replaced.map((message) => [message.status, message.summary]), [["completed", "[replace-probe] Second text."]], "The second call did not replace the pending text.");
+	assert.equal(scenarioRequests["[replace-probe]"].length, 2, "The turn did not continue once after the replaced compaction.");
+	console.log("PASS: a second compact call replaced the pending text; one compaction ran, with the newer text.");
+
+	await startScenario("[failure-probe]");
+	const rejected = await compactionsOf(await scenarioSession("[failure-probe]"));
+	assert.deepEqual(rejected.map((message) => message.status), ["failed"], "The rejected compaction did not fail.");
+	const resumeDeadline = Date.now() + 10_000;
+	while (Date.now() < resumeDeadline && scenarioRequests["[failure-probe]"].length < 2) await new Promise((resolve) => setTimeout(resolve, 100));
+	assert.equal(scenarioRequests["[failure-probe]"].length, 2, "The task did not continue once after the failed compaction.");
+	assert.ok(bodyText(scenarioRequests["[failure-probe]"][1]).includes(failureText), "The agent was not told that its compaction failed.");
+	assert.ok(bodyText(scenarioRequests["[failure-probe]"][1]).includes(scenarioPrompt), "The older context is missing after the failed compaction.");
+	console.log("PASS: a failed compaction kept the older context, and the task continued with a message about it.");
+
+	const cancelRun = startScenario("[cancel-probe]");
+	const cancelSession = await scenarioSession("[cancel-probe]");
+	assert.ok((await waitForCompactionStart(serverURL, cancelSession)).compaction, "The compaction to cancel did not start.");
+	api(serverURL, "POST", `/api/session/${encodeURIComponent(cancelSession)}/interrupt`, {});
+	await cancelRun;
+	assert.deepEqual((await compactionsOf(cancelSession)).map((message) => message.status), ["failed"], "The cancelled compaction did not end as failed.");
+	await new Promise((resolve) => setTimeout(resolve, 1_500));
+	assert.equal(scenarioRequests["[cancel-probe]"].length, 1, "The notice woke a session that the user had stopped.");
+	await runCli(
+		["--server", serverURL, "run", "--session", cancelSession, "--model", "compact-sim/sim", "--format", "json", "Go on."],
+		path.join(runDir, "scenario-cancel-follow-up.log"),
+	);
+	assert.ok(bodyText(scenarioRequests["[cancel-probe]"][1]).includes(failureText), "The agent was not told that its compaction was cancelled.");
+	console.log("PASS: a cancelled compaction did not wake the stopped session; the next prompt told the agent about it.");
+
+	const freshRun = startScenario("[fresh-probe]");
+	const freshSession = await scenarioSession("[fresh-probe]");
+	assert.ok((await waitForCompactionStart(serverURL, freshSession)).compaction, "The fresh compaction did not start.");
+	api(serverURL, "POST", `/api/session/${encodeURIComponent(freshSession)}/prompt`, { text: "Sent during the fresh compaction.", delivery: "steer" });
+	await freshRun;
+	assert.deepEqual((await compactionsOf(freshSession)).map((message) => message.status), ["completed"], "The fresh compaction did not complete.");
+	const afterFresh = bodyText(scenarioRequests["[fresh-probe]"][1]);
+	assert.ok(afterFresh.includes("<summary>") && !afterFresh.includes("<recent-context>"), "Fresh compaction kept recent messages.");
+	assert.ok(!afterFresh.includes(scenarioPrompt), "Fresh compaction kept the original prompt.");
+	assert.ok(scenarioRequests["[fresh-probe]"].some((body) => bodyText(body).includes("Sent during the fresh compaction.")), "A message sent during the fresh compaction was lost.");
+	console.log("PASS: fresh continued from the summary alone and kept a message sent during it.");
+
+	await startScenario("[tail-probe]");
+	const tailSession = await scenarioSession("[tail-probe]");
+	await runCli(
+		["--server", serverURL, "run", "--session", tailSession, "--model", "compact-sim/sim", "--format", "json", "Do the second part."],
+		path.join(runDir, "scenario-tail-follow-up.log"),
+	);
+	const afterTail = bodyText(scenarioRequests["[tail-probe]"][2]);
+	assert.ok(afterTail.includes("<recent-context>") && afterTail.includes("Do the second part."), "Compaction without fresh lost the latest exchange.");
+	assert.ok(!afterTail.includes(scenarioPrompt), "Compaction without fresh kept the older exchange.");
+	console.log("PASS: without fresh the latest exchange stayed beside the summary.");
+
+	await startScenario("[background-probe]");
+	const overBackground = await compactionsOf(await scenarioSession("[background-probe]"));
+	assert.deepEqual(overBackground.map((message) => [message.status, message.summary]), [["completed", "[background-probe] Agent text."]], "OpenCode's background summary replaced the agent's text.");
+	assert.equal(compactionModelRequests.length, requestsBeforeScenarios, "A compaction with the agent's text still asked the model for a summary.");
+	const serverLogText = await readFile(path.join(xdg.data, "opencode", "log", "opencode.log"), "utf8");
+	const declined = serverLogText.split("\n").filter((line) => line.includes("background compaction failed")).length;
+	assert.ok(declined >= 1 && declined <= 2, `Expected one or two declined background summaries, got ${declined}; without one this scenario proves nothing.`);
+	console.log(`PASS: at 130,000/200,000 tokens the agent's text won over OpenCode's background summary, with no summary request (${declined} declined in the server log).`);
 
 	const idleOutput = await runCli(
 		["--server", serverURL, "run", "--model", "compact-sim/sim", "--format", "json", "--title", "compact-auto idle probe", "Idle threshold probe."],
