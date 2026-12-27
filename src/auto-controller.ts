@@ -24,6 +24,8 @@ interface AutoState {
 	pendingSummary?: string;
 	/** The compaction hook returned `pendingSummary`, so OpenCode saved it as the summary. */
 	pendingApplied?: boolean;
+	/** The agent asked to continue from the summary alone. */
+	pendingFresh?: boolean;
 	pendingPreviousStatus?: Status;
 	pendingUsed?: number;
 	pendingWindow?: number;
@@ -128,6 +130,7 @@ function failureMessage(status: number | undefined): string {
 export interface CompactionAnswer {
 	readonly background: boolean;
 	readonly summary?: string;
+	readonly fresh?: boolean;
 }
 
 export interface AutoController {
@@ -231,6 +234,7 @@ export async function createAutoController(
 		state.pendingSource = undefined;
 		state.pendingSummary = undefined;
 		state.pendingApplied = undefined;
+		state.pendingFresh = undefined;
 		state.pendingPreviousStatus = undefined;
 		state.pendingUsed = undefined;
 		state.pendingWindow = undefined;
@@ -256,7 +260,7 @@ export async function createAutoController(
 		await ctx.session.instructions.entry.remove({ sessionID, key: CHECKPOINT_KEY }).catch(() => undefined);
 	}
 
-	async function manualPendingResult(sessionID: string, state: AutoState, checkpoint: string): Promise<string | undefined> {
+	async function manualPendingResult(sessionID: string, state: AutoState, checkpoint: string, fresh: boolean): Promise<string | undefined> {
 		if (!state.pendingID && !state.activeEventID) return undefined;
 
 		let messages: readonly StoredMessage[] | undefined;
@@ -332,6 +336,7 @@ export async function createAutoController(
 			state.pendingSource = "manual";
 			state.pendingSummary = checkpoint;
 			state.pendingApplied = undefined;
+			state.pendingFresh = fresh;
 			state.pendingStageKey = undefined;
 			state.stageSignal = undefined;
 			await save(sessionID, state);
@@ -389,6 +394,7 @@ export async function createAutoController(
 		usage: Measurement | undefined,
 		source: Source,
 		summary?: string,
+		fresh = false,
 	): Promise<string> {
 		if (source !== "manual" && (usage?.used === undefined || usage.window === undefined)) {
 			return "Compaction skipped: measured usage or the current model window is unknown.";
@@ -403,6 +409,7 @@ export async function createAutoController(
 		state.pendingSource = source;
 		state.pendingSummary = summary;
 		state.pendingApplied = undefined;
+		state.pendingFresh = fresh;
 		state.pendingPreviousStatus = source === "manual" ? previousStatus : undefined;
 		state.pendingUsed = usage?.used;
 		state.pendingWindow = usage?.window;
@@ -536,12 +543,13 @@ export async function createAutoController(
 		if (!record(input) || typeof input.summary !== "string") return "Compaction needs a non-empty summary.";
 		const checkpoint = input.summary.trim();
 		if (!checkpoint) return "Compaction needs a non-empty summary.";
+		const fresh = input.fresh === true;
 		return serialized(sessionID, async () => {
 			const state = await stateFor(sessionID);
-			const pendingResult = await manualPendingResult(sessionID, state, checkpoint);
+			const pendingResult = await manualPendingResult(sessionID, state, checkpoint, fresh);
 			if (pendingResult) return pendingResult;
 			state.stageSignal = undefined;
-			return queue(sessionID, state, undefined, "manual", checkpoint);
+			return queue(sessionID, state, undefined, "manual", checkpoint, fresh);
 		});
 	}
 
@@ -597,7 +605,7 @@ export async function createAutoController(
 			if (state.pendingSource !== "manual" || !state.pendingSummary) return { background: false };
 			state.pendingApplied = true;
 			await save(sessionID, state);
-			return { background: false, summary: state.pendingSummary };
+			return { background: false, summary: state.pendingSummary, fresh: state.pendingFresh === true };
 		});
 	}
 

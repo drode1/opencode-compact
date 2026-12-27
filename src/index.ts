@@ -71,12 +71,13 @@ const plugin: Plugin.Plugin = {
 		});
 
 		const compactionRegistration = await ctx.session.hook("compaction", async (event) => {
-			const { background, summary } = await auto.onCompaction(event.sessionID, event.model.providerID);
+			const { background, summary, fresh } = await auto.onCompaction(event.sessionID, event.model.providerID);
 			// OpenCode would use a held background summary without asking again, in place of the agent's own. Rejecting
 			// fails only that background attempt, before its model request; OpenCode gives up after two per compaction.
 			if (background) throw new Error("opencode-compact declined a background summary: the agent writes its own");
 			// With a result OpenCode skips its own summary request and still keeps the recent messages beside it.
-			if (summary) event.result = { summary };
+			// Its `keepID` names the first of those messages; a null one keeps none.
+			if (summary) event.result = fresh ? { summary, metadata: { keepID: null } } : { summary };
 		});
 
 		const idleRegistration = auto.enabled
@@ -113,6 +114,11 @@ const plugin: Plugin.Plugin = {
 						summary: {
 							type: "string",
 							description: "Goal, current state, findings, changed files, decisions, constraints and next actions.",
+						},
+						fresh: {
+							type: "boolean",
+							description:
+								"true continues from the summary alone, without the recent messages. Use it when the next stage needs a clean context, such as reviewing your own work with fresh eyes. Default: false.",
 						},
 					},
 					required: ["summary"],

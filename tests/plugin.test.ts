@@ -157,7 +157,7 @@ async function start(
 		async compaction(sessionID: string, runningID?: string, providerID = model.providerID) {
 			const history = stored[sessionID] ?? [];
 			if (runningID) stored[sessionID] = [...history, { id: runningID, type: "compaction", status: "running", time: { created: Date.now() } }];
-			const event: { sessionID: string; model: typeof model; messages: unknown[]; result?: { summary: string } } = {
+			const event: { sessionID: string; model: typeof model; messages: unknown[]; result?: { summary: string; metadata?: Record<string, unknown> } } = {
 				sessionID,
 				model: { ...model, providerID },
 				messages: [],
@@ -1225,6 +1225,19 @@ test("a replacement that OpenCode refuses clears the pending request", async () 
 	compactErrors.push({ status: 409 });
 	expect(await host.tool("compact", "session", { summary: "Second text" })).toContain("HTTP 409");
 	expect(await host.tool("compact", "session", { summary: "Third text" })).toStartWith(`Compaction queued (${compactID("session", 0, 2)}, manual)`);
+	await host.cleanup();
+});
+
+test("fresh drops the recent messages, and the newest call decides", async () => {
+	const host = await start({ session: [measured(3000)] });
+	const id = compactID("session", 0, 1);
+	await host.request("session");
+	await host.tool("compact", "session", { summary: "Review my work", fresh: true });
+	expect(await host.compaction("session", id)).toEqual({ summary: "Review my work", metadata: { keepID: null } });
+	await host.tool("compact", "session", { summary: "Keep the tail" });
+	expect(await host.compaction("session", id)).toEqual({ summary: "Keep the tail" });
+	await host.tool("compact", "session", { summary: "Clean again", fresh: true });
+	expect(await host.compaction("session", id)).toEqual({ summary: "Clean again", metadata: { keepID: null } });
 	await host.cleanup();
 });
 
