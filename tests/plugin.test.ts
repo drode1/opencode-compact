@@ -1228,6 +1228,31 @@ test("a replacement that OpenCode refuses clears the pending request", async () 
 	await host.cleanup();
 });
 
+test("the agent learns that its compaction failed, without waking a stopped session", async () => {
+	for (const source of ["manual", "stage", "idle"]) {
+		const host = await start({ session: [measured(1000)] }, { auto: true });
+		const id = compactID("session", 0, 1);
+		await host.request("session");
+		host.setStored("session", [measured(4000)]);
+		await host.request("session");
+		if (source === "manual") await host.tool("compact", "session", { summary: "Not applied" });
+		if (source === "stage") await host.tool("compact_stage", "session", { summary: "Not applied" });
+		if (source === "idle") host.setStored("session", [measured(5500)]);
+		await host.idle("session");
+		const now = Date.now();
+		await host.emit({ id: "start", created: now, type: "session.compaction.started", data: { sessionID: "session", reason: "manual", inputID: id } });
+		await host.emit({ id: "fail", created: now + 1, type: "session.compaction.failed", data: { sessionID: "session", reason: "manual", inputID: id, error: { type: "aborted", message: "Compaction cancelled" } } });
+		await host.tool("context_usage", "session");
+		const notices = (host.calls as [string, any][]).filter(([name, input]) => name === "synthetic" && input.description === "Compaction failed");
+		expect(notices).toHaveLength(source === "idle" ? 0 : 1);
+		if (source === "idle") continue;
+		expect(notices[0][1]).toMatchObject({ sessionID: "session", id: `${id}_failed`, delivery: "steer", resume: false });
+		expect(notices[0][1].text).toContain("your summary was not applied");
+		expect(await host.tool("compact", "session", { summary: "Again" })).toStartWith("Compaction queued");
+		await host.cleanup();
+	}
+});
+
 test("background summaries are declined, so OpenCode never holds one in place of the agent's text", async () => {
 	const host = await start({ session: [measured(3000)] });
 	await host.request("session");

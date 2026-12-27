@@ -55,6 +55,8 @@ const CHECKPOINT_KEY = "checkpoint";
  * session instructions instead.
  */
 const SELF_SUMMARIZING_PROVIDERS = new Set(["cursor"]);
+const failureNotice =
+	"Compaction failed or was cancelled; your summary was not applied and the older context is still in place. Check the current session state before continuing.";
 const EVENT_FAILURE_KEY = `${STATE_PREFIX}events-unavailable`;
 const initialState = (): AutoState => ({
 	version: 1,
@@ -359,6 +361,8 @@ export async function createAutoController(
 		const stageKey = state.pendingStageKey;
 		if (stageKey) await ctx.session.instructions.entry.remove({ sessionID, key: stageKey }).catch(() => undefined);
 		if (source === "manual") {
+			// The summary was not used, so a copy kept for a provider that writes its own is outdated.
+			await ctx.session.instructions.entry.remove({ sessionID, key: CHECKPOINT_KEY }).catch(() => undefined);
 			state.status = state.pendingPreviousStatus;
 			if (state.status !== "disabled") state.note = undefined;
 		} else {
@@ -611,6 +615,7 @@ export async function createAutoController(
 			return;
 		}
 		let stageContinuation: { id: string; summary: string } | undefined;
+		let failedRequest: string | undefined;
 		await serialized(sessionID, async () => {
 			const state = await stateFor(sessionID);
 			if (!appendEvent(state, eventID)) return;
@@ -649,6 +654,7 @@ export async function createAutoController(
 			}
 			if (type === "session.compaction.failed") {
 				if (state.pendingID && inputID === state.pendingID) {
+					if (state.pendingSource !== "idle") failedRequest = state.pendingID;
 					await failedAttempt(sessionID, state, state.pendingID, record(data.error) ? httpStatus(data.error) : undefined);
 					return;
 				}
@@ -758,6 +764,20 @@ export async function createAutoController(
 			clearActive(state);
 			await save(sessionID, state);
 		});
+		if (failedRequest) {
+			// The agent was told that its summary would replace the context. Without a wake-up the notice joins the current
+			// turn, or the next one when the user stopped this one.
+			await ctx.session
+				.synthetic({
+					sessionID,
+					id: `${failedRequest}_failed`,
+					text: failureNotice,
+					description: "Compaction failed",
+					delivery: "steer",
+					resume: false,
+				})
+				.catch(() => console.warn("compact: unable to report a failed compaction"));
+		}
 		if (stageContinuation) {
 			try {
 				await ctx.session.synthetic({
