@@ -316,10 +316,12 @@ export async function createAutoController(
 		}
 		if (compaction && !ambiguousTerminal) return "A compaction is still pending or running for this session.";
 		if (state.activeEventID) return "A compaction is still pending or running for this session.";
-		if (!eventFailure && state.status !== "disabled") return "A compaction is already pending or running for this session.";
-		if (state.pendingSource === "manual") return "A manual compaction is still pending; retry after it completes or its session record becomes available.";
 
 		if (state.pendingID) {
+			const id = state.pendingID;
+			const replaced = state.pendingSource === "manual";
+			// A failure of a manual request restores the automatic status it interrupted.
+			if (!replaced) state.pendingPreviousStatus = state.status === "disabled" ? "disabled" : undefined;
 			try {
 				await placeCheckpoint(sessionID, checkpoint);
 			} catch {
@@ -332,7 +334,16 @@ export async function createAutoController(
 			state.stageSignal = undefined;
 			await save(sessionID, state);
 			await ctx.session.instructions.entry.remove({ sessionID, key: STAGE_KEY }).catch(() => undefined);
-			return `Manual checkpoint attached to existing compaction (${state.pendingID}); no duplicate compaction was queued.`;
+			try {
+				// Admission is idempotent by ID: a request still waiting stays as it is, one the user removed is queued again.
+				await ctx.session.compact({ sessionID, id, delivery: "steer" });
+			} catch (error) {
+				await failedAttempt(sessionID, state, id, httpStatus(error));
+				return failureMessage(httpStatus(error));
+			}
+			return replaced
+				? `The earlier pending summary was replaced (${id}). Compaction runs before your next response; then continue the same task.`
+				: `Your summary replaced the one of the pending automatic compaction (${id}). It runs when the current turn ends at the latest; continue the same task.`;
 		}
 
 		clearActive(state);

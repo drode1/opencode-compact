@@ -192,6 +192,9 @@ const tokens = (input: number, output: number, reasoning: number, read: number, 
 });
 
 
+const compactIDs = (host: Awaited<ReturnType<typeof start>>) =>
+	(host.calls as [string, { id?: string }][]).filter(([name]) => name === "compact").map(([, input]) => input.id);
+
 test("context_usage считает последний измеренный ответ и окно модели", async () => {
 	const created = Date.now() - 65_000;
 	const host = await start({
@@ -533,21 +536,21 @@ test("manual and idle compaction serialize in either invocation order", async ()
 	for (const manualFirst of [true, false]) {
 		const host = await start({ session: [measured(6000)] }, { auto: true });
 		await host.request("session");
-		let manualResult = "";
+		const id = compactID("session", 0, 1);
 		if (manualFirst) {
-			const manual = host.tool("compact", "session", { summary: "Manual wins" });
+			const manual = host.tool("compact", "session", { summary: "Manual text" });
 			const idle = host.idle("session");
-			manualResult = await manual;
+			expect(await manual).toStartWith("Compaction queued");
 			await idle;
-			expect(manualResult).toContain("manual");
 		} else {
 			const idle = host.idle("session");
-			const manual = host.tool("compact", "session", { summary: "Idle wins" });
-			manualResult = await manual;
+			const manual = host.tool("compact", "session", { summary: "Manual text" });
+			expect(await manual).toStartWith("Your summary replaced the one of the pending automatic compaction");
 			await idle;
-			expect(manualResult).toContain("already pending or running");
 		}
-		expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toHaveLength(1);
+		// The second request names the same ID, which OpenCode joins to the first.
+		expect(new Set(compactIDs(host))).toEqual(new Set([id]));
+		expect(await host.compaction("session", id)).toEqual({ summary: "Manual text" });
 		await host.cleanup();
 	}
 });
@@ -631,9 +634,8 @@ test("manual, idle and stage share a guard with native compaction in either orde
 			expect(afterNative).toStartWith("Compaction queued");
 			expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toHaveLength(1);
 		} else {
-			expect(afterNative).toContain("attached to existing compaction");
-			expect(afterNative).toContain(ownID);
-			expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toHaveLength(1);
+			expect(afterNative).toContain(`pending automatic compaction (${ownID})`);
+			expect(compactIDs(host)).toEqual([ownID, ownID]);
 		}
 		await host.cleanup();
 	}
@@ -897,8 +899,8 @@ test("manual checkpoint adopts a pending auto compaction after event loss and th
 	await host.failEvents();
 
 	const firstManual = await host.tool("compact", "session", { summary: "Manual checkpoint one" });
-	expect(firstManual).toContain("attached to existing compaction");
-	expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toHaveLength(1);
+	expect(firstManual).toContain("replaced the one of the pending automatic compaction");
+	expect(compactIDs(host)).toEqual([compactID("session", 0, 1), compactID("session", 0, 1)]);
 	const firstState = JSON.parse(host.storage.get("compact-auto:v1:session") ?? "{}");
 	const completedAt = Math.max(Date.now(), firstState.pendingAt + 1);
 	host.setStored("session", [
@@ -909,6 +911,7 @@ test("manual checkpoint adopts a pending auto compaction after event loss and th
 	expect(secondManual).toStartWith("Compaction queued (msg_compactauto_session_g1_a1, manual)");
 	expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toEqual([
 		["compact", { sessionID: "session", id: compactID("session", 0, 1), delivery: "queue" }],
+		["compact", { sessionID: "session", id: compactID("session", 0, 1), delivery: "steer" }],
 		["compact", { sessionID: "session", id: compactID("session", 1, 1), delivery: "steer" }],
 	]);
 	await host.cleanup();
@@ -1199,6 +1202,29 @@ test("the agent's summary becomes the compaction only for the plugin's own manua
 	await own.end();
 	expect(await host.compaction("session", id)).toBeUndefined();
 	expect(checkpointCalls(host)).not.toContain("put");
+	await host.cleanup();
+});
+
+test("a newer compact call replaces the pending summary under the same request", async () => {
+	const host = await start({ session: [measured(3000)] }, { compactErrors: [] });
+	const id = compactID("session", 0, 1);
+	await host.request("session");
+	await host.tool("compact", "session", { summary: "First text" });
+	expect(await host.tool("compact", "session", { summary: "Second text" })).toStartWith(`The earlier pending summary was replaced (${id})`);
+	expect(await host.tool("compact", "session", { summary: " " })).toBe("Compaction needs a non-empty summary.");
+	expect(compactIDs(host)).toEqual([id, id]);
+	expect(await host.compaction("session", id)).toEqual({ summary: "Second text" });
+	await host.cleanup();
+});
+
+test("a replacement that OpenCode refuses clears the pending request", async () => {
+	const compactErrors: unknown[] = [];
+	const host = await start({ session: [measured(3000)] }, { compactErrors });
+	await host.request("session");
+	await host.tool("compact", "session", { summary: "First text" });
+	compactErrors.push({ status: 409 });
+	expect(await host.tool("compact", "session", { summary: "Second text" })).toContain("HTTP 409");
+	expect(await host.tool("compact", "session", { summary: "Third text" })).toStartWith(`Compaction queued (${compactID("session", 0, 2)}, manual)`);
 	await host.cleanup();
 });
 
