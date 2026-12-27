@@ -163,6 +163,7 @@ const plugin: Plugin.Plugin = {
 			await idleRegistration?.dispose();
 			await tools.dispose();
 			await eventTask;
+			auto.dispose();
 		};
 	},
 };

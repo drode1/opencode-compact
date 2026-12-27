@@ -3,6 +3,7 @@ import type { Plugin } from "@opencode/plugin";
 import plugin from "../src/index.js";
 import { compactID, stageContinuationID } from "../src/auto-compact.js";
 import type { ModelList, StoredMessage } from "../src/usage-source.js";
+import { suppliedSummaries } from "../src/supplied-summaries.js";
 import { IsolatedFleetReceiverSimulator } from "./fleet-receiver-simulator.js";
 
 interface ContextEvent {
@@ -1344,6 +1345,55 @@ test("a checkpoint left by an earlier version is dropped after any completed com
 		expect(checkpointCalls(host)).toEqual(["remove"]);
 		await host.cleanup();
 	}
+});
+
+test("a Cursor provider that accepts supplied summaries gets the agent's text as the summary", async () => {
+	const { providers, requests } = suppliedSummaries();
+	providers.add("cursor");
+	try {
+		for (const source of ["manual", "stage"]) {
+			const host = await start({ session: [measured(1000)] }, { auto: true });
+			const id = compactID("session", 0, 1);
+			await host.updateModels({ data: [{ ...model, providerID: "cursor", limit: { context: 10_000 } }] });
+			await host.request("session", [], "cursor");
+			host.setStored("session", [measured(4000)]);
+			await host.request("session", [], "cursor");
+			if (source === "manual") expect(await host.tool("compact", "session", { summary: "Agent text" })).not.toContain("provider writes");
+			else {
+				await host.tool("compact_stage", "session", { summary: "Agent text" });
+				await host.idle("session");
+			}
+			// Announced before the compaction runs, so the provider does not ask Cursor even if its hook runs first.
+			expect(requests.has(id)).toBe(true);
+			const own = manualEvents(host, id, Date.now());
+			await own.start();
+			expect(await host.compaction("session", id, "cursor")).toEqual({ summary: "Agent text" });
+			await own.end();
+			await host.tool("context_usage", "session");
+			expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "put")).toEqual([]);
+			expect(requests.has(id)).toBe(false);
+			await host.cleanup();
+		}
+	} finally {
+		providers.delete("cursor");
+	}
+});
+
+test("a summary is announced again after a plugin reload and withdrawn when the plugin stops", async () => {
+	const { requests } = suppliedSummaries();
+	const storage = new Map<string, string>();
+	const id = compactID("session", 0, 1);
+	const first = await start({ session: [measured(3000)] }, { storage });
+	await first.request("session");
+	await first.tool("compact", "session", { summary: "Kept" });
+	expect(requests.has(id)).toBe(true);
+	await first.cleanup();
+	expect(requests.has(id)).toBe(false);
+	const second = await start({ session: [measured(3000)] }, { storage });
+	await second.tool("context_usage", "session");
+	expect(requests.has(id)).toBe(true);
+	await second.cleanup();
+	expect(requests.has(id)).toBe(false);
 });
 
 test("Cursor writes its own summary, so the checkpoint stays in the instructions until the next compaction", async () => {

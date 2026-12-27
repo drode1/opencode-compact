@@ -1,5 +1,6 @@
 import type { Plugin } from "@opencode/plugin";
 import { compactID, idleEligible, stageContinuationID, stageEligible, stageGrowthRequired } from "./auto-compact.js";
+import { suppliedSummaries } from "./supplied-summaries.js";
 import { lastUsage, modelWindow, type ModelList, type StoredMessage } from "./usage-source.js";
 
 type Status = "pending" | "compacting" | "cooldown" | "disabled";
@@ -53,10 +54,12 @@ const STAGE_KEY = "compact-auto-stage";
 const CHECKPOINT_KEY = "checkpoint";
 /**
  * Cursor keeps the conversation on its side and answers the compaction hook with its own summary, which shortens
- * that conversation too. A summary from here would replace only OpenCode's copy, so the checkpoint goes to the
- * session instructions instead.
+ * that conversation too. A provider version that cannot continue from another plugin's summary would lose the one
+ * from here, so the checkpoint goes to the session instructions instead.
  */
 const SELF_SUMMARIZING_PROVIDERS = new Set(["cursor"]);
+const summarizesItself = (providerID: string) =>
+	SELF_SUMMARIZING_PROVIDERS.has(providerID) && !suppliedSummaries().providers.has(providerID);
 const failureNotice =
 	"Compaction failed or was cancelled; your summary was not applied and the older context is still in place. Check the current session state before continuing.";
 /** Attempts since the last completed compaction after which a failure no longer resumes the task by itself. */
@@ -145,6 +148,8 @@ export interface AutoController {
 	stage(sessionID: string, input: unknown): Promise<string>;
 	/** What to answer to OpenCode's compaction hook. */
 	onCompaction(sessionID: string, providerID: string): Promise<CompactionAnswer>;
+	/** Withdraws the summaries this instance announced and can no longer supply. */
+	dispose(): void;
 	status(sessionID: string): Promise<string>;
 }
 
@@ -157,6 +162,7 @@ export async function createAutoController(
 	const controllerStartedAt = Date.now();
 	const states = new Map<string, AutoState>();
 	const locks = new Map<string, Promise<void>>();
+	const announced = new Set<string>();
 	let eventFailure: string | undefined;
 
 	if (enabled) {
@@ -194,6 +200,7 @@ export async function createAutoController(
 				state.note = "persistent state unavailable; automatic compaction is disabled";
 			}
 			states.set(sessionID, state);
+			announce(state);
 		}
 		if (eventFailure) {
 			state.status = "disabled";
@@ -231,7 +238,19 @@ export async function createAutoController(
 		return true;
 	}
 
+	function announce(state: AutoState) {
+		if (!state.pendingID || !state.pendingSummary) return;
+		announced.add(state.pendingID);
+		suppliedSummaries().requests.add(state.pendingID);
+	}
+
+	function withdraw(id: string) {
+		announced.delete(id);
+		suppliedSummaries().requests.delete(id);
+	}
+
 	function clearPending(state: AutoState) {
+		if (state.pendingID) withdraw(state.pendingID);
 		state.pendingID = undefined;
 		state.pendingSource = undefined;
 		state.pendingSummary = undefined;
@@ -253,7 +272,7 @@ export async function createAutoController(
 		state.activeOwned = false;
 	}
 
-	const selfSummarizing = (sessionID: string) => SELF_SUMMARIZING_PROVIDERS.has(getModel(sessionID)?.providerID ?? "");
+	const selfSummarizing = (sessionID: string) => summarizesItself(getModel(sessionID)?.providerID ?? "");
 	const providerNote = (sessionID: string) =>
 		selfSummarizing(sessionID)
 			? " This model's provider writes the summary itself; yours stays in the session instructions until the next completed compaction."
@@ -343,6 +362,7 @@ export async function createAutoController(
 			}
 			state.pendingSource = "manual";
 			state.pendingSummary = checkpoint;
+			announce(state);
 			state.pendingApplied = undefined;
 			state.pendingFresh = fresh;
 			state.pendingStageKey = undefined;
@@ -417,6 +437,7 @@ export async function createAutoController(
 		state.pendingID = id;
 		state.pendingSource = source;
 		state.pendingSummary = summary;
+		announce(state);
 		state.pendingApplied = undefined;
 		state.pendingFresh = fresh;
 		state.pendingPreviousStatus = source === "manual" ? previousStatus : undefined;
@@ -606,7 +627,7 @@ export async function createAutoController(
 			const running = messages.filter((message) => message.type === "compaction" && message.status === "running").at(-1);
 			if (!running) return { background: true };
 			const state = await stateFor(sessionID);
-			if (SELF_SUMMARIZING_PROVIDERS.has(providerID) || running.id !== state.pendingID) return { background: false };
+			if (summarizesItself(providerID) || running.id !== state.pendingID) return { background: false };
 			if (!state.pendingSummary) return { background: false };
 			state.pendingApplied = true;
 			await save(sessionID, state);
@@ -847,5 +868,9 @@ export async function createAutoController(
 		});
 	}
 
-	return { enabled, onIdle, onEvent, eventLost, onContext, manual, stage, onCompaction, status };
+	function dispose() {
+		for (const id of [...announced]) withdraw(id);
+	}
+
+	return { enabled, onIdle, onEvent, eventLost, onContext, manual, stage, onCompaction, dispose, status };
 }
