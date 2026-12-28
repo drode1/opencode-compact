@@ -4,7 +4,7 @@ import { contextLine } from "./context-usage.js";
 import { modelWindow, type ModelList, type StoredMessage } from "./usage-source.js";
 
 const stageNudge =
-	"Measured context usage has reached at least 55% of the current window. If a milestone is complete or stale output has piled up, call compact({summary}) with the goal, findings, decisions, files, constraints and next step, then continue. Otherwise continue the current work; this reminder does not itself compact or interrupt.";
+	"Measured context usage has reached at least 55% of the current window. If a milestone is complete or stale output has piled up, call compact({summary}) with the assignment word for word, what is not done yet, findings, decisions, files, constraints and next step, then continue. Otherwise continue the current work; this reminder does not itself compact or interrupt.";
 
 interface Snapshot {
 	used?: number;
@@ -107,13 +107,13 @@ const plugin: Plugin.Plugin = {
 			editor.add({
 				name: "compact",
 				description:
-					"Replace older context with your summary and continue the task from it. It takes effect before your next response. Call it after every completed milestone, such as planning before implementation or implementation before testing, when stale tool output piles up, and before switching to another task; do not wait for the context to fill up. Call it by itself, without other tools in the same step. The summary is what remains of the older context, so include the goal, findings, files, decisions, constraints and next step. A newer call replaces a summary that is still waiting. This action is not subject to auto thresholds.",
+					"Replace older context with your summary and continue the task from it. It takes effect before your next response. Call it after every completed milestone, such as planning before implementation or implementation before testing, when stale tool output piles up, and before switching to another task; do not wait for the context to fill up. Call it by itself, without other tools in the same step. The summary is what remains of the older context, so include the goal, findings, files, decisions, constraints and next step. Copy the assignment you work on word for word, with its rules and IDs, and list what is not done yet: details you leave out are lost. A newer call replaces a summary that is still waiting. This action is not subject to auto thresholds.",
 				input: {
 					type: "object",
 					properties: {
 						summary: {
 							type: "string",
-							description: "Goal, current state, findings, changed files, decisions, constraints and next actions.",
+							description: "The assignment with its rules and IDs word for word, current state, findings, changed files, decisions, constraints, what is not done yet and next actions.",
 						},
 						fresh: {
 							type: "boolean",
@@ -138,13 +138,13 @@ const plugin: Plugin.Plugin = {
 				editor.add({
 					name: "compact_stage",
 					description:
-						"The deferred variant of compact, for a stage boundary where the current turn must finish first; otherwise prefer compact. Pass a concise checkpoint of the goal, findings, decisions, files, constraints and next step: it becomes the summary. Compaction waits until the session is idle, then the task continues from the checkpoint. It requires at least 30% measured usage and 15% growth since the first measurement of this session or after the last completed compaction.",
+						"The deferred variant of compact, for a stage boundary where the current turn must finish first; otherwise prefer compact. Pass a checkpoint of the assignment with its rules and IDs word for word, findings, decisions, files, constraints, what is not done yet and next step: it becomes the summary. Compaction waits until the session is idle, then the task continues from the checkpoint. It requires at least 30% measured usage and 15% growth since the first measurement of this session or after the last completed compaction.",
 					input: {
 						type: "object",
 						properties: {
 							summary: {
 								type: "string",
-								description: "A brief stage checkpoint: goal, findings, files, decisions, constraints and next step.",
+								description: "The stage checkpoint: the assignment word for word, findings, files, decisions, constraints, what is not done yet and next step.",
 							},
 						},
 						required: ["summary"],
