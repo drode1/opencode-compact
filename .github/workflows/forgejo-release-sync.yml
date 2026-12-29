@@ -3,134 +3,29 @@ name: Sync published releases to Forgejo
 on:
   release:
     types: [published]
+  workflow_dispatch:
+  schedule:
+    - cron: '47 3 * * *'
 
 permissions:
   contents: read
+
+concurrency:
+  group: forgejo-release-sync
+  cancel-in-progress: false
 
 jobs:
   sync:
     if: github.server_url == 'https://github.com'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    env:
-      FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
-      FORGEJO_API: https://git.eremezov.ru/api/v1
+    timeout-minutes: 30
     steps:
-      - name: Download the published GitHub assets
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Copy missing releases and assets
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.release.tag_name }}
-        run: |
-          set -euo pipefail
-          test -n "$FORGEJO_TOKEN"
-          mkdir -p out
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir out
-
-      - name: Create or update the matching Forgejo release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.release.tag_name }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json
-          import os
-          import pathlib
-          import urllib.error
-          import urllib.parse
-          import urllib.request
-
-          api = os.environ["FORGEJO_API"].rstrip("/")
-          forgejo_token = os.environ["FORGEJO_TOKEN"]
-          github_token = os.environ["GH_TOKEN"]
-          owner, repo = os.environ["GITHUB_REPOSITORY"].split("/", 1)
-          tag = os.environ["TAG"]
-
-          def request(base, path, token, method="GET", payload=None, content_type="application/json"):
-              headers = {"Authorization": f"token {token}", "Accept": "application/json"}
-              data = None
-              if payload is not None:
-                  data = json.dumps(payload, ensure_ascii=False).encode()
-                  headers["Content-Type"] = content_type
-              req = urllib.request.Request(base + path, data=data, headers=headers, method=method)
-              try:
-                  with urllib.request.urlopen(req) as response:
-                      raw = response.read()
-                      return response.status, json.loads(raw) if raw else {}
-              except urllib.error.HTTPError as error:
-                  if error.code == 404:
-                      return 404, {}
-                  raise RuntimeError(f"HTTP {error.code} for {method} {path}") from error
-
-          status, release = request(
-              "https://api.github.com",
-              f"/repos/{owner}/{repo}/releases/tags/{urllib.parse.quote(tag, safe='')}",
-              github_token,
-          )
-          if status != 200:
-              raise SystemExit(f"GitHub release is unavailable: {tag}")
-
-          status, forgejo_release = request(
-              api,
-              f"/repos/e.remezov/opencode-compact/releases/tags/{urllib.parse.quote(tag, safe='')}",
-              forgejo_token,
-          )
-          if status == 404:
-              status, forgejo_release = request(
-                  api,
-                  "/repos/e.remezov/opencode-compact/releases",
-                  forgejo_token,
-                  method="POST",
-                  payload={
-                      "tag_name": tag,
-                      "target_commitish": release["target_commitish"],
-                      "name": release["name"],
-                      "body": release.get("body") or "",
-                      "draft": False,
-                      "prerelease": release.get("prerelease", False),
-                  },
-              )
-              if status != 201:
-                  raise SystemExit(f"Could not create Forgejo release: {tag}")
-          elif status != 200:
-              raise SystemExit(f"Could not read Forgejo release: {tag}")
-          elif forgejo_release.get("tag_name") != tag:
-              raise SystemExit(f"Forgejo release tag mismatch: {tag}")
-
-          release_id = forgejo_release["id"]
-          existing = {asset["name"]: asset for asset in forgejo_release.get("assets", [])}
-          for path in sorted(pathlib.Path("out").iterdir()):
-              if not path.is_file():
-                  continue
-              import hashlib
-              contents = path.read_bytes()
-              digest = hashlib.sha256(contents).hexdigest()
-              current = existing.get(path.name)
-              if current:
-                  download = urllib.request.Request(
-                      current["browser_download_url"],
-                      headers={"Authorization": f"token {forgejo_token}"},
-                  )
-                  with urllib.request.urlopen(download) as response:
-                      remote_contents = response.read()
-                  if hashlib.sha256(remote_contents).hexdigest() != digest:
-                      raise SystemExit(f"Forgejo asset differs: {path.name}")
-                  continue
-              query = urllib.parse.urlencode({"name": path.name})
-              headers = {
-                  "Authorization": f"token {forgejo_token}",
-                  "Accept": "application/json",
-                  "Content-Type": "application/octet-stream",
-              }
-              req = urllib.request.Request(
-                  f"{api}/repos/e.remezov/opencode-compact/releases/{release_id}/assets?{query}",
-                  data=contents, headers=headers, method="POST",
-              )
-              try:
-                  with urllib.request.urlopen(req) as response:
-                      if response.status != 201:
-                          raise SystemExit(f"Could not upload Forgejo asset: {path.name}")
-              except urllib.error.HTTPError as error:
-                  raise SystemExit(f"Could not upload Forgejo asset: {path.name} (HTTP {error.code})") from error
-              print(f"Uploaded {path.name} sha256={digest}")
-          PY
+          FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+        run: python3 .github/scripts/forgejo-release-sync.py
