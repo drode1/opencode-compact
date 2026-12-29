@@ -7,7 +7,7 @@
 
 > **Disclaimer.** This is an independent plugin. It is not affiliated with, endorsed by or maintained by the OpenCode project or Anomaly.
 
-A tool that lets the agent compact its context at the boundary between work stages, in OpenCode and Rune.
+A tool that lets the agent compact its context at the boundary between work stages, in OpenCode and OpenCode.
 
 ## Source
 

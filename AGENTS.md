@@ -1,6 +1,6 @@
 # opencode-compact
 
-Плагин OpenCode Rune на `@opencode/plugin`: строка о заполнении окна в каждом запросе модели, инструменты `context_usage` и `compact`. Поведение для пользователя описано в `README.md`. Под OMP плагин не грузится, для OMP есть отдельный проект `omp-compact`.
+Плагин OpenCode на `@opencode/plugin`: строка о заполнении окна в каждом запросе модели, инструменты `context_usage` и `compact`. Поведение для пользователя описано в `README.md`. Под OMP плагин не грузится, для OMP есть отдельный проект `omp-compact`.
 
 ## Структура
 
