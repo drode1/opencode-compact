@@ -1,4 +1,4 @@
-# The primary repository bumps and tags. The Forgejo mirror is read-only.
+# The primary repository bumps and tags on GitHub.
 name: Tag the next release
 
 on:
@@ -60,7 +60,7 @@ jobs:
             git push --atomic origin HEAD:refs/heads/main "refs/tags/v$version"
           fi
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
-      - name: Publish on GitHub, then copy to Forgejo
+      - name: Publish on GitHub
         if: steps.tag.outputs.tag != ''
         env:
           TAG: ${{ steps.tag.outputs.tag }}
@@ -71,7 +71,6 @@ jobs:
           gh workflow run github-release.yml -f tag="$TAG"
           for _ in $(seq 120); do
             if gh release view "$TAG" >/dev/null 2>&1; then
-              gh workflow run forgejo-release-sync.yml
               exit 0
             fi
             sleep 10

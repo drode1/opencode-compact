@@ -12,9 +12,9 @@
 - `scripts/probe-compact-inbox.ts` - ручная проверка контракта сервера на живом OpenCode (`npm run probe:live`). В `check` не входит и создаёт синтетические сессии.
 - `.deploy/` и `.forgejo/workflows/ci.yml` - общий эталон CI плагинов. Меняй их только вместе с эталоном, без локальных отличий.
 
-- `.github/workflows/auto-release.yml`, `forgejo-release-sync.yml` и `.github/scripts/forgejo-release-sync.py` - собственная автоматика этого репозитория: тег и выпуск на GitHub, копия релизов в Forgejo.
+- `.github/workflows/auto-release.yml` - собственная автоматика этого репозитория: тег и выпуск на GitHub.
 
-Основной репозиторий - `github.com/drode1/opencode-compact` (`origin`). `git.eremezov.ru/e.remezov/opencode-compact` (`forgejo`) - pull-зеркало только для чтения, push туда не делается.
+Основной репозиторий - `github.com/drode1/opencode-compact` (`origin`).
 
 ## Правила кода
 
@@ -26,7 +26,7 @@
 ## Проверка и выпуск
 
 - `npm run check` - typecheck, тесты и сверка версий. Его же запускает job `validate`.
-- Версию вручную не меняй. Job `tag` из `auto-release.yml` на push в `main` на GitHub поднимает patch-версию в `package.json`, `package-lock.json` и `.version-bump.json`, ставит тег `vX.Y.Z` и запускает `github-release.yml`, а затем `forgejo-release-sync.yml`. Копированию в Forgejo нужен секрет `FORGEJO_TOKEN` в GitHub Actions.
+- Версию вручную не меняй. Job `tag` из `auto-release.yml` на push в `main` на GitHub поднимает patch-версию в `package.json`, `package-lock.json` и `.version-bump.json`, ставит тег `vX.Y.Z` и запускает `github-release.yml`.
 - OpenCode подключает плагин по тегу: `git+https://github.com/drode1/opencode-compact.git#vX.Y.Z`.
 
 ## Политика версий
@@ -41,8 +41,8 @@
 Перед каждым выпуском:
 
 1. Определи уровень (PATCH, MINOR или MAJOR) по всем изменениям с прошлого тега и запиши выбор с причиной в задаче.
-2. Проверь, что авторитетная версия в `.version-bump.json`, версии в `package.json` и `package-lock.json` и метаданные выпуска соответствуют выбранному уровню, а тег, версия пакета и версии релизов GitHub и Forgejo совпадают.
-3. Укажи выбранный уровень и причину в заметках выпуска. GitHub Release получает автоматические заметки, поэтому после его создания допиши их в описание на GitHub и проверь копию в Forgejo: уже заполненное описание там синхронизация не переписывает.
+2. Проверь, что авторитетная версия в `.version-bump.json`, версии в `package.json` и `package-lock.json` и метаданные выпуска соответствуют выбранному уровню, а тег, версия пакета и версия GitHub Release совпадают.
+3. Укажи выбранный уровень и причину в заметках выпуска. GitHub Release получает автоматические заметки, поэтому после его создания допиши их в описание на GitHub.
 
 Как это сочетается с job `tag`:
 
