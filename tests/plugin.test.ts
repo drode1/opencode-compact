@@ -30,7 +30,7 @@ const stageContinuationID = (sessionID: string, generation: number) =>
 /** A plugin host that records what the plugin asks OpenCode to do. */
 async function start(
 	stored: Record<string, StoredMessage[]> = {},
-	options: { contextFails?: boolean; storageSetFails?: boolean; auto?: boolean; omitAutoOption?: boolean; storage?: Map<string, string>; compactErrors?: unknown[]; syntheticErrors?: unknown[]; fleetReceiver?: IsolatedFleetReceiverSimulator } = {},
+	options: { contextFails?: boolean; storageSetFails?: boolean; auto?: boolean; omitAutoOption?: boolean; storage?: Map<string, string>; compactErrors?: unknown[]; syntheticErrors?: unknown[]; fleetReceiver?: IsolatedFleetReceiverSimulator; directory?: string } = {},
 ) {
 	let models: ModelList = { data: [{ ...model, limit: { context: 10_000 } }] };
 	let hook: ((event: ContextEvent) => Promise<void>) | undefined;
@@ -48,6 +48,7 @@ async function start(
 	const eventFailureSeen = Promise.withResolvers<void>();
 
 	const ctx = {
+		location: { directory: options.directory ?? "/project" },
 		options: options.omitAutoOption ? {} : { auto: options.auto ?? false },
 		storage: {
 			get: async (key: string) => storage.get(key),
@@ -92,6 +93,8 @@ async function start(
 				hooks.set(name, callback);
 				return { dispose: async () => void calls.push(`dispose ${name}`) };
 			},
+			// Every session of these tests is in /project.
+			get: async () => ({ location: { directory: "/project" } }),
 			context: async ({ sessionID }: { sessionID: string }) => {
 				if (options.contextFails) throw new Error("unavailable");
 				return stored[sessionID] ?? [];
@@ -1419,4 +1422,28 @@ test("Cursor writes its own summary, so the checkpoint stays in the instructions
 	await host.emit({ id: "later-end", created: now + 11, type: "session.compaction.ended", data: { sessionID: "session", reason: "auto", text: "summary" } });
 	expect(checkpointCalls(host)).toEqual(["put", "remove"]);
 	await host.cleanup();
+});
+
+test("the plugin of another open folder leaves the session's compaction alone", async () => {
+	const storage = new Map<string, string>();
+	const own = await start({}, { auto: true, storage });
+	const other = await start({}, { auto: true, storage, directory: "/other" });
+	const both = async (event: unknown) => {
+		await own.emit(event);
+		await other.emit(event);
+	};
+	await own.request("s1", [], "cursor");
+	for (const round of [1, 2]) {
+		await own.tool("compact", "s1", { summary: `summary ${round}` });
+		const id = compactIDs(own).at(-1);
+		await both({ id: `start-${round}`, type: "session.compaction.started", created: round * 10, data: { sessionID: "s1", reason: "manual", inputID: id } });
+		await both({ id: `end-${round}`, type: "session.compaction.ended", created: round * 10 + 1, data: { sessionID: "s1", reason: "manual" } });
+	}
+	// Cursor writes its own summary, so the agent's stays in the instructions: nobody else may remove it.
+	expect(other.calls).toEqual([]);
+	const stored = storage.get("compact-auto:v1:s1");
+	await other.emit({ id: "start-3", type: "session.compaction.started", created: 30, data: { sessionID: "s1", reason: "auto" } });
+	expect(storage.get("compact-auto:v1:s1")).toBe(stored);
+	await own.cleanup();
+	await other.cleanup();
 });
