@@ -48,9 +48,13 @@ const plugin: Plugin.Plugin = {
 			const now = Date.now();
 			const stored = await ctx.session.context({ sessionID: event.sessionID }).catch(() => []);
 			const window = modelWindow(models, event.model.providerID, event.model.id);
-			const measurement = await auto.onContext(event.sessionID, stored as readonly StoredMessage[], window);
-			const { used, stageNudge: nudgeID } = measurement;
 			const previous = snapshots.get(event.sessionID);
+			// An error in this hook fails the whole turn, and the turn does not need the measurement.
+			const measurement = await auto.onContext(event.sessionID, stored as readonly StoredMessage[], window).catch((error: unknown) => {
+				console.warn(`opencode-compact: context measurement skipped: ${error instanceof Error ? error.message : String(error)}`);
+				return { used: previous?.used, stageNudge: undefined };
+			});
+			const { used, stageNudge: nudgeID } = measurement;
 			const started = previous?.started ?? stored[0]?.time.created ?? now;
 			snapshots.set(event.sessionID, {
 				used,

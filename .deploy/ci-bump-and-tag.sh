@@ -19,6 +19,7 @@ die() {
 
 cd "$ROOT"
 [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]] || die 'HEAD не совпадает с проверенным коммитом'
+node .deploy/tag-sidecars.mjs check
 git config user.name 'forgejo-actions[bot]'
 git config user.email 'forgejo-actions[bot]@users.noreply.local'
 

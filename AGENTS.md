@@ -29,7 +29,7 @@
 
 - `npm run check` - typecheck, тесты и сверка версий. Его же запускает job `validate`.
 - Версию вручную не меняй. Job `release` из `.forgejo/workflows/ci.yml` на push в `main` поднимает patch-версию в `package.json`, `package-lock.json` и `.version-bump.json`, ставит тег `vX.Y.Z` и создаёт релиз Forgejo. На GitHub релиз по тегу из зеркала публикует `github-release.yml`.
-- OpenCode подключает плагин по тегу: `git+ssh://git@git.eremezov.ru/e.remezov/opencode-compact.git#vX.Y.Z`.
+- OpenCode подключает плагин по тегу: `git+ssh://git@github.com/drode1/opencode-compact.git#vX.Y.Z`.
 
 ## Политика версий
 
@@ -50,3 +50,9 @@
 
 - PATCH: версию вручную не меняй, job поднимет её сам.
 - MINOR и MAJOR - единственное исключение из правила «Версию вручную не меняй»: до push в `main` задай новую версию командой `npm run version:bump -- X.Y.Z` (для MINOR `X.(Y+1).0`, для MAJOR `(X+1).0.0`), проверь `npm run check` и закоммить изменённые манифесты без `[skip ci]`. Если тега `vX.Y.Z` ещё нет, job выпускает именно эту версию без дополнительного patch-инкремента.
+
+## Sidecar в теге
+
+OpenCode ставит плагин из Git без сборки, поэтому тег должен содержать `dist/sidecar/darwin-arm64` и `dist/sidecar/linux-x64`. После любой правки в `rust/` запустите на Mac `node .deploy/tag-sidecars.mjs build` и закоммитьте подготовленные файлы. Выпуск останавливается на `node .deploy/tag-sidecars.mjs check`, если файла нет или он старше исходников Rust.
+
+Не добавляй в `package.json` скрипты `build`, `prepare`, `prepack`, `install`, `preinstall`, `postinstall`: при установке из Git npm тогда запускает вложенный `npm install`, а OpenCode его не выполняет и не загружает плагин.

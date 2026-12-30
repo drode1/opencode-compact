@@ -21,7 +21,7 @@ test("the release manifest stages the generated sidecar artifact", () => {
 	expect(pkg.files).toContain("dist");
 	expect(pkg.scripts["bundle:sidecar"]).toBe("node .deploy/build-sidecar.mjs --release");
 	expect(pkg.scripts["bundle:release"]).toBe("node .deploy/build-sidecar.mjs --release --target x86_64-unknown-linux-gnu");
-	expect(pkg.scripts.prepack).toBe("npm run bundle:sidecar");
+	expect(releaseScript).toContain("node .deploy/tag-sidecars.mjs check");
 	expect(bump.artifacts).toContain("dist");
 	expect(releaseScript).toContain("npm run bundle:release");
 	expect(releaseScript).not.toContain("npm run bundle:sidecar");
@@ -31,4 +31,12 @@ test("the release manifest stages the generated sidecar artifact", () => {
 	expect(buildScript).toContain('const targetIndex = process.argv.indexOf("--target")');
 	expect(buildScript).toContain("const targetEntry = target ? matrix.find");
 	expect(buildScript).toContain('...(target ? ["--target", target] : [])');
+});
+
+// With any of these npm prepares a Git dependency by running itself inside it, and OpenCode cannot do that.
+test("OpenCode can install the package from a Git tag", () => {
+	const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+	for (const name of ["build", "prepare", "prepack", "preinstall", "install", "postinstall"]) {
+		expect(Object.keys(pkg.scripts)).not.toContain(name);
+	}
 });

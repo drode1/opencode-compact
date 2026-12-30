@@ -5,6 +5,8 @@ import { fileURLToPath } from "node:url";
 
 const PROTOCOL = "v1";
 const MAX_OUTPUT_BYTES = 64 * 1024;
+// The core only computes. No answer in this time means it is stuck.
+const REQUEST_LIMIT_MS = 5_000;
 
 export interface PolicyInput {
 	readonly used?: number;
@@ -46,7 +48,7 @@ function resolveSidecarPath() {
 	if (existsSync(packaged)) return packaged;
 	const localDebug = join(moduleDirectory, "..", "rust", "compact-core", "target", "debug", executable);
 	if (existsSync(localDebug)) return localDebug;
-	throw Error(`opencode-compact Rust sidecar is unavailable for ${platform}; published releases currently include linux-x64 only`);
+	throw Error(`opencode-compact Rust sidecar is unavailable for ${platform}; release tags include darwin-arm64 and linux-x64`);
 }
 
 function encode(value: string) {
@@ -75,22 +77,62 @@ function requiredNumber(value: number) {
 	return String(value);
 }
 
+/**
+ * Starts the sidecar and starts it again when it has stopped. Every request is a pure calculation, so
+ * repeating the one that was lost is safe.
+ */
 export async function startCompactSidecar(): Promise<CompactSidecar> {
+	let current = Promise.resolve(await launch());
+	let stopped = false;
+	async function ask<T>(request: (sidecar: LaunchedSidecar) => Promise<T>): Promise<T> {
+		const used = current;
+		try {
+			return await request(await used);
+		} catch (error) {
+			const alive = await used.then((sidecar) => sidecar.alive(), () => false);
+			if (alive || stopped) throw error;
+			if (current === used) current = launch();
+			return request(await current);
+		}
+	}
+	return {
+		policy: (input) => ask((sidecar) => sidecar.policy(input)),
+		compactID: (sessionID, generation, attempt) => ask((sidecar) => sidecar.compactID(sessionID, generation, attempt)),
+		stageContinuationID: (sessionID, generation) => ask((sidecar) => sidecar.stageContinuationID(sessionID, generation)),
+		async close() {
+			stopped = true;
+			await (await current).close();
+		},
+	};
+}
+
+interface LaunchedSidecar extends CompactSidecar {
+	alive(): boolean;
+}
+
+async function launch(): Promise<LaunchedSidecar> {
 	const child = spawn(resolveSidecarPath(), [], { stdio: ["pipe", "pipe", "pipe"] });
 	let buffer = "";
-	const pending: { resolve(fields: string[]): void; reject(error: Error): void }[] = [];
+	const pending: { timer: ReturnType<typeof setTimeout>; resolve(fields: string[]): void; reject(error: Error): void }[] = [];
 	let closed = false;
+	let failed = false;
 	let closeResolve!: () => void;
 	let closeReject!: (error: Error) => void;
 	const closedPromise = new Promise<void>((resolve, reject) => {
 		closeResolve = resolve;
 		closeReject = reject;
 	});
+	// Only close() waits for the exit; without it a stop is reported by the next request.
+	closedPromise.catch(() => undefined);
 
 	const rejectPending = (error: Error) => {
-		for (const current of pending.splice(0)) current.reject(error);
+		for (const current of pending.splice(0)) {
+			clearTimeout(current.timer);
+			current.reject(error);
+		}
 	};
 	const fail = (error: Error) => {
+		failed = true;
 		rejectPending(error);
 		if (!closed) child.kill();
 	};
@@ -113,6 +155,7 @@ export async function startCompactSidecar(): Promise<CompactSidecar> {
 				fail(Error("opencode-compact sidecar returned an unexpected response"));
 				return;
 			}
+			clearTimeout(current.timer);
 			try {
 				current.resolve(parseResponse(line));
 			} catch (error) {
@@ -129,9 +172,10 @@ export async function startCompactSidecar(): Promise<CompactSidecar> {
 	});
 
 	const command = (name: string, fields: string[] = []) => {
-		if (closed) return Promise.reject(Error("opencode-compact sidecar is closed"));
+		if (closed || failed) return Promise.reject(Error("opencode-compact sidecar is closed"));
 		return new Promise<string[]>((resolve, reject) => {
-			pending.push({ resolve, reject });
+			const timer = setTimeout(() => fail(Error("opencode-compact sidecar did not answer in time")), REQUEST_LIMIT_MS);
+			pending.push({ timer, resolve, reject });
 			child.stdin.write([PROTOCOL, name, ...fields].join("\t") + "\n");
 		});
 	};
@@ -146,6 +190,7 @@ export async function startCompactSidecar(): Promise<CompactSidecar> {
 	}
 
 	return {
+		alive: () => !closed && !failed,
 		async policy(input) {
 			const baseline = input.baseline !== undefined && Number.isSafeInteger(input.baseline) && input.baseline >= 0 ? input.baseline : 0;
 			const response = await command("policy", [optionalToken(input.used), optionalToken(input.window), String(baseline), optionalToken(input.retryAfter)]);

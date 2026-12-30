@@ -48,7 +48,7 @@ Automatic compaction stays off when `auto` is omitted or set to `false`; set `"o
 Add a released tag to the `plugins` array in `opencode.json` using the Forgejo SSH remote:
 
 ```json
-"git+ssh://git@git.eremezov.ru/e.remezov/opencode-compact.git#vX.Y.Z"
+"git+ssh://git@github.com/drode1/opencode-compact.git#vX.Y.Z"
 ```
 
 For example, the plugin object can include options:
@@ -57,7 +57,7 @@ For example, the plugin object can include options:
 {
   "plugins": [
     {
-      "package": "git+ssh://git@git.eremezov.ru/e.remezov/opencode-compact.git#vX.Y.Z",
+      "package": "git+ssh://git@github.com/drode1/opencode-compact.git#vX.Y.Z",
       "options": { "auto": true }
     }
   ]
@@ -71,7 +71,7 @@ OpenCode installs the plugin directly from the pinned git tag. No separate repos
 To roll back, replace the tag in the plugin `package` entry with a previously released tag, for example `v1.0.2`, keeping the same Forgejo SSH URL, then reload OpenCode:
 
 ```json
-"git+ssh://git@git.eremezov.ru/e.remezov/opencode-compact.git#v1.0.2"
+"git+ssh://git@github.com/drode1/opencode-compact.git#v1.0.2"
 ```
 
 OpenCode installs the pinned version on reload. Rollback needs only this versioned reference change and no deletion of plugin files.

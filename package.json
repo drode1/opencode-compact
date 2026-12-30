@@ -25,7 +25,6 @@
     "version:check": "bash .deploy/validate-versions.sh",
     "version:bump": "bash .deploy/bump-version.sh",
     "probe:live": "bun scripts/probe-compact-inbox.ts",
-    "prepack": "npm run bundle:sidecar",
     "package:check": "node .deploy/check-package-content.mjs"
   },
   "devDependencies": {
