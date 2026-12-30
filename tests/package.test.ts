@@ -26,6 +26,8 @@ test("the release manifest stages the generated sidecar artifact", () => {
 	expect(releaseScript).toContain("npm run bundle:release");
 	expect(releaseScript).not.toContain("npm run bundle:sidecar");
 	expect(releaseScript).not.toContain("npm run bundle --if-present");
+	expect(releaseScript).toContain('archive_name=$(npm pack --ignore-scripts --pack-destination "$pack_dir")');
+	expect(releaseScript).toContain('archive="$pack_dir/$archive_name"');
 	expect(buildScript).toContain('const targetIndex = process.argv.indexOf("--target")');
 	expect(buildScript).toContain("const targetEntry = target ? matrix.find");
 	expect(buildScript).toContain('...(target ? ["--target", target] : [])');

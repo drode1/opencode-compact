@@ -124,7 +124,8 @@ fi
 npm run bundle:release
 node .deploy/verify-sidecar-layout.mjs
 pack_dir=$(mktemp -d)
-archive=$(npm pack --ignore-scripts --pack-destination "$pack_dir")
+archive_name=$(npm pack --ignore-scripts --pack-destination "$pack_dir")
+archive="$pack_dir/$archive_name"
 trap 'rm -rf -- "$pack_dir"' EXIT
 npm run package:check -- --archive "$archive"
 mapfile -d '' -t stage_paths < <(python3 "$MANIFEST" paths "$ROOT" "$CONFIG")
