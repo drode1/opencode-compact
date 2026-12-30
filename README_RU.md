@@ -21,7 +21,7 @@
 
 ### Архитектура runtime
 
-Пакет содержит pinned Rust sidecar и запускает его через line-oriented stdio RPC. Rust выполняет пороговую политику сжатия и генерацию стабильных ID, которые использует установленный runtime плагина. TypeScript остаётся тонким OpenCode-адаптером для hooks, session storage, чтения моделей и сообщений, регистрации инструментов и сериализации ответов. `npm run bundle:sidecar` собирает бинарник платформы в `dist/sidecar/<platform>-<arch>/`; JavaScript fallback для policy отсутствует.
+Пакет содержит pinned Rust sidecar и запускает его через line-oriented stdio RPC. Rust выполняет пороговую политику сжатия и генерацию стабильных ID, которые использует установленный runtime плагина. TypeScript остаётся тонким OpenCode-адаптером для hooks, session storage, чтения моделей и сообщений, регистрации инструментов и сериализации ответов. `npm run bundle:sidecar` собирает бинарник текущей host-платформы в `dist/sidecar/<platform>-<arch>/`. `npm run bundle:release` предназначена только для release workflow и требует runner `linux-x64`; release проверяет `dist/sidecar/linux-x64/compact-sidecar` и этот же путь в результате `npm pack --ignore-scripts`. Выпущенные теги содержат только Linux x64. Для macOS или Windows собирайте пакет локально на целевой платформе. JavaScript fallback для policy отсутствует.
 
 - `context_usage()` возвращает последний снимок этой сессии и число запросов модели с запуска плагина или с последнего `compact`.
 - При заполнении окна от 80% ответ `context_usage` предлагает завершить этап и вызвать `compact({summary})`. Само напоминание не запускает сжатие.

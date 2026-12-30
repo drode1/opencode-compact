@@ -21,7 +21,7 @@ Like OpenCode, it uses the smaller of the non-zero `limit.input` and `limit.cont
 
 ### Runtime architecture
 
-The package includes a pinned Rust sidecar and starts it over line-oriented stdio RPC. Rust owns the compaction threshold policy and stable compaction IDs used by the installed plugin runtime. TypeScript remains the thin OpenCode adapter for hooks, session storage, model/message reads, tool registration and response serialization. `npm run bundle:sidecar` builds the platform binary into `dist/sidecar/<platform>-<arch>/`; there is no JavaScript policy fallback.
+The package includes a pinned Rust sidecar and starts it over line-oriented stdio RPC. Rust owns the compaction threshold policy and stable compaction IDs used by the installed plugin runtime. TypeScript remains the thin OpenCode adapter for hooks, session storage, model/message reads, tool registration and response serialization. `npm run bundle:sidecar` builds the host-platform binary into `dist/sidecar/<platform>-<arch>/`. `npm run bundle:release` is reserved for the release workflow and requires a `linux-x64` runner; the release checks `dist/sidecar/linux-x64/compact-sidecar` and the same path in `npm pack --ignore-scripts`. Published release tags contain Linux x64 only. Build the package locally on macOS or Windows when that platform is required. There is no JavaScript policy fallback.
 
 - `context_usage()` returns the last snapshot of the session and the number of model requests since the plugin started or since the last `compact`.
 - From 80% of the window the `context_usage` answer suggests finishing the stage and calling `compact({summary})`. The reminder itself does not compact anything.

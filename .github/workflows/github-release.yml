@@ -145,6 +145,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [[ "$GITHUB_REPOSITORY" == */opencode-compact ]]; then
+            npm run bundle:release
+          fi
           if [[ -d .release-tests ]]; then mv .release-tests "$RUNNER_TEMP/release-tests"; fi
           node -e '
             const fs = require("fs")
@@ -154,6 +157,9 @@ jobs:
           out="$RUNNER_TEMP/packages"
           mkdir -p "$out"
           npm pack --ignore-scripts --pack-destination "$out"
+          archive=$(find "$out" -maxdepth 1 -name '*.tgz' -print -quit)
+          test -n "$archive"
+          npm run package:check -- --archive "$archive"
           for manifest in plugins/*/plugin.toml; do
             [[ -f "$manifest" ]] || continue
             name=$(basename "$(dirname "$manifest")")

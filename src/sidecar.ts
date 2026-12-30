@@ -32,16 +32,21 @@ function executableName() {
 	return process.platform === "win32" ? "compact-sidecar.exe" : "compact-sidecar";
 }
 
+function platformKey() {
+	return `${process.platform}-${process.arch}`;
+}
+
 function resolveSidecarPath() {
 	const configured = process.env.OPENCODE_COMPACT_SIDECAR?.trim();
 	if (configured) return configured;
 	const moduleDirectory = dirname(fileURLToPath(import.meta.url));
 	const executable = executableName();
-	const packaged = join(moduleDirectory, "..", "dist", "sidecar", `${process.platform}-${process.arch}`, executable);
+	const platform = platformKey();
+	const packaged = join(moduleDirectory, "..", "dist", "sidecar", platform, executable);
 	if (existsSync(packaged)) return packaged;
 	const localDebug = join(moduleDirectory, "..", "rust", "compact-core", "target", "debug", executable);
 	if (existsSync(localDebug)) return localDebug;
-	throw Error("opencode-compact Rust sidecar is unavailable; install a package containing the platform binary");
+	throw Error(`opencode-compact Rust sidecar is unavailable for ${platform}; published releases currently include linux-x64 only`);
 }
 
 function encode(value: string) {
