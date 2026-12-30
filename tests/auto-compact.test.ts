@@ -1,36 +1,47 @@
 import { expect, test } from "bun:test";
-import { compactID, idleEligible, stageEligible } from "../src/auto-compact.js";
+import { afterAll, beforeAll } from "bun:test";
+import { startCompactSidecar, type CompactSidecar } from "../src/sidecar.js";
 import { lastUsage } from "../src/usage-source.js";
 
-test("idle threshold has inclusive 55% and 30% growth boundaries", () => {
-	expect(idleEligible({ used: 5499, window: 10_000 })).toBe(false);
-	expect(idleEligible({ used: 5500, window: 10_000 })).toBe(true);
-	expect(idleEligible({ used: 8000, window: 10_000, baseline: 5001 })).toBe(false);
-	expect(idleEligible({ used: 8000, window: 10_000, baseline: 5000 })).toBe(true);
+let sidecar: CompactSidecar;
+
+beforeAll(async () => {
+	sidecar = await startCompactSidecar();
 });
 
-test("integer percentage boundary includes 110000 of a 200000-token window", () => {
-	expect(idleEligible({ used: 109_999, window: 200_000 })).toBe(false);
-	expect(idleEligible({ used: 110_000, window: 200_000 })).toBe(true);
+afterAll(async () => {
+	await sidecar.close();
 });
 
-test("first compaction does not wait for a post-compaction baseline", () => {
-	expect(idleEligible({ used: 5500, window: 10_000 })).toBe(true);
+test("idle threshold has inclusive 55% and 30% growth boundaries", async () => {
+	expect((await sidecar.policy({ used: 5499, window: 10_000 })).idleEligible).toBe(false);
+	expect((await sidecar.policy({ used: 5500, window: 10_000 })).idleEligible).toBe(true);
+	expect((await sidecar.policy({ used: 8000, window: 10_000, baseline: 5001 })).idleEligible).toBe(false);
+	expect((await sidecar.policy({ used: 8000, window: 10_000, baseline: 5000 })).idleEligible).toBe(true);
 });
 
-test("explicit stage transition needs measured 30% usage and 15% growth", () => {
-	expect(stageEligible({ used: 2999, window: 10_000 })).toBe(false);
-	expect(stageEligible({ used: 3000, window: 10_000 })).toBe(true);
-	expect(stageEligible({ used: 5000, window: 10_000, baseline: 3501 })).toBe(false);
-	expect(stageEligible({ used: 5000, window: 10_000, baseline: 3500 })).toBe(true);
+test("integer percentage boundary includes 110000 of a 200000-token window", async () => {
+	expect((await sidecar.policy({ used: 109_999, window: 200_000 })).idleEligible).toBe(false);
+	expect((await sidecar.policy({ used: 110_000, window: 200_000 })).idleEligible).toBe(true);
 });
 
-test("stage threshold uses exact integer gain at the boundary for a 200000-token window", () => {
-	expect(stageEligible({ used: 90_000, window: 200_000, baseline: 60_001 })).toBe(false);
-	expect(stageEligible({ used: 90_000, window: 200_000, baseline: 60_000 })).toBe(true);
+test("first compaction does not wait for a post-compaction baseline", async () => {
+	expect((await sidecar.policy({ used: 5500, window: 10_000 })).idleEligible).toBe(true);
 });
 
-test("unknown usage, invalid windows and cooldown growth never pass", () => {
+test("explicit stage transition needs measured 30% usage and 15% growth", async () => {
+	expect((await sidecar.policy({ used: 2999, window: 10_000 })).stageEligible).toBe(false);
+	expect((await sidecar.policy({ used: 3000, window: 10_000 })).stageEligible).toBe(true);
+	expect((await sidecar.policy({ used: 5000, window: 10_000, baseline: 3501 })).stageEligible).toBe(false);
+	expect((await sidecar.policy({ used: 5000, window: 10_000, baseline: 3500 })).stageEligible).toBe(true);
+});
+
+test("stage threshold uses exact integer gain at the boundary for a 200000-token window", async () => {
+	expect((await sidecar.policy({ used: 90_000, window: 200_000, baseline: 60_001 })).stageEligible).toBe(false);
+	expect((await sidecar.policy({ used: 90_000, window: 200_000, baseline: 60_000 })).stageEligible).toBe(true);
+});
+
+test("unknown usage, invalid windows and cooldown growth never pass", async () => {
 	for (const measurement of [
 		{},
 		{ used: 6000 },
@@ -38,18 +49,18 @@ test("unknown usage, invalid windows and cooldown growth never pass", () => {
 		{ used: Number.NaN, window: 10_000 },
 		{ used: 6000, window: 10_000, retryAfter: 6501 },
 	]) {
-		expect(idleEligible(measurement)).toBe(false);
-		expect(stageEligible(measurement)).toBe(false);
+		expect((await sidecar.policy(measurement)).idleEligible).toBe(false);
+		expect((await sidecar.policy(measurement)).stageEligible).toBe(false);
 	}
-	expect(stageEligible({ used: 6500, window: 10_000, retryAfter: 6500 })).toBe(true);
+	expect((await sidecar.policy({ used: 6500, window: 10_000, retryAfter: 6500 })).stageEligible).toBe(true);
 });
 
-test("compact request ID is stable per session, generation and attempt", () => {
-	const id = compactID("ses-test-123", 4, 2);
+test("compact request ID is stable per session, generation and attempt", async () => {
+	const id = await sidecar.compactID("ses-test-123", 4, 2);
 	expect(id).toStartWith("msg_");
-	expect(compactID("ses-test-123", 4, 2)).toBe(id);
-	expect(compactID("ses-test-123", 5, 2)).not.toBe(id);
-	expect(compactID("ses-test-123", 4, 3)).not.toBe(id);
+	expect(await sidecar.compactID("ses-test-123", 4, 2)).toBe(id);
+	expect(await sidecar.compactID("ses-test-123", 5, 2)).not.toBe(id);
+	expect(await sidecar.compactID("ses-test-123", 4, 3)).not.toBe(id);
 });
 
 test("lastUsage ignores assistant measurements before the last completed compaction", () => {

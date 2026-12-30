@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
 import type { Plugin } from "@opencode/plugin";
 import plugin from "../src/index.js";
-import { compactID, stageContinuationID } from "../src/auto-compact.js";
 import type { ModelList, StoredMessage } from "../src/usage-source.js";
 import { suppliedSummaries } from "../src/supplied-summaries.js";
 import { IsolatedFleetReceiverSimulator } from "./fleet-receiver-simulator.js";
@@ -20,6 +19,13 @@ interface FakeTool {
 }
 
 const model = { providerID: "p", id: "m" };
+
+// Expected wire values used by the host assertions; production IDs come from the Rust sidecar.
+const expectedSessionID = (sessionID: string) => sessionID.replace(/[^a-zA-Z0-9_-]/g, "_");
+const compactID = (sessionID: string, generation: number, attempt: number) =>
+	`msg_compactauto_${expectedSessionID(sessionID)}_g${generation}_a${attempt}`;
+const stageContinuationID = (sessionID: string, generation: number) =>
+	`msg_compactauto_${expectedSessionID(sessionID)}_g${generation}_continue`;
 
 /** A plugin host that records what the plugin asks OpenCode to do. */
 async function start(

@@ -19,6 +19,10 @@ The plugin does not add time or token usage to the system prompt, so the cached 
 
 Like OpenCode, it uses the smaller of the non-zero `limit.input` and `limit.context`; if only one is known, that one. Usage counts input tokens, cache reads and writes, output tokens and reasoning. Automatic compaction is off by default; enable it explicitly with `"options": { "auto": true }`.
 
+### Runtime architecture
+
+The package includes a pinned Rust sidecar and starts it over line-oriented stdio RPC. Rust owns the compaction threshold policy and stable compaction IDs used by the installed plugin runtime. TypeScript remains the thin OpenCode adapter for hooks, session storage, model/message reads, tool registration and response serialization. `npm run bundle:sidecar` builds the platform binary into `dist/sidecar/<platform>-<arch>/`; there is no JavaScript policy fallback.
+
 - `context_usage()` returns the last snapshot of the session and the number of model requests since the plugin started or since the last `compact`.
 - From 80% of the window the `context_usage` answer suggests finishing the stage and calling `compact({summary})`. The reminder itself does not compact anything.
 - When a model turn becomes idle, automatic compaction queues with `delivery: "queue"` at 55% measured usage and at least 30% growth since the post-compaction baseline, or from zero before the first compaction. It waits only for a running `shell` or `codemode` owned by that same session; descendant work and `subagent` entries are not treated as the parent's work. Unknown usage is never estimated for this decision.

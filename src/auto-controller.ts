@@ -1,5 +1,5 @@
 import type { Plugin } from "@opencode/plugin";
-import { compactID, idleEligible, stageContinuationID, stageEligible, stageGrowthRequired } from "./auto-compact.js";
+import type { CompactSidecar } from "./sidecar.js";
 import { suppliedSummaries } from "./supplied-summaries.js";
 import { lastUsage, modelWindow, type ModelList, type StoredMessage } from "./usage-source.js";
 
@@ -157,6 +157,7 @@ export async function createAutoController(
 	ctx: Plugin.Context,
 	getModels: () => ModelList | undefined,
 	getModel: (sessionID: string) => { providerID: string; id: string } | undefined,
+	sidecar: CompactSidecar,
 ): Promise<AutoController> {
 	const enabled = ctx.options.auto === true;
 	const controllerStartedAt = Date.now();
@@ -429,7 +430,7 @@ export async function createAutoController(
 			return "Compaction skipped: measured usage or the current model window is unknown.";
 		}
 		const attempt = state.attempt + 1;
-		const id = compactID(sessionID, state.generation, attempt);
+		const id = await sidecar.compactID(sessionID, state.generation, attempt);
 		const previousStatus = state.status;
 		const stageKey = source === "stage" ? STAGE_KEY : undefined;
 		state.attempt = attempt;
@@ -525,18 +526,19 @@ export async function createAutoController(
 			const state = await stateFor(sessionID);
 			const used = lastUsage(messages, state.completedAt);
 			await prepareMeasurement(sessionID, state, { used, window });
+			const policy = await sidecar.policy({ used, window, baseline: 0 });
 			if (
 				state.status !== "disabled" &&
 				!state.pendingID &&
 				!state.activeEventID &&
 				used !== undefined &&
 				window !== undefined &&
-				used >= Math.ceil((window / 100) * 55) &&
+				used >= policy.idleThreshold &&
 				state.stageNudgeGeneration !== state.generation
 			) {
 				state.stageNudgeGeneration = state.generation;
 				const saved = await save(sessionID, state);
-				return { used, stageNudge: saved ? `${compactID(sessionID, state.generation, 0)}_nudge` : undefined };
+				return { used, stageNudge: saved ? `${await sidecar.compactID(sessionID, state.generation, 0)}_nudge` : undefined };
 			}
 			return { used };
 		});
@@ -553,14 +555,16 @@ export async function createAutoController(
 			if (state.stageSignal !== undefined) {
 				const summary = state.stageSignal;
 				state.stageSignal = undefined;
-				if (!stageEligible({ ...usage, baseline: state.stageBaseline, retryAfter: state.retryAfter })) {
+				const policy = await sidecar.policy({ ...usage, baseline: state.stageBaseline, retryAfter: state.retryAfter });
+				if (!policy.stageEligible) {
 					await save(sessionID, state);
 					return;
 				}
 				await queue(sessionID, state, usage, "stage", summary);
 				return;
 			}
-			if (!idleEligible({ ...usage, baseline: state.baseline, retryAfter: state.retryAfter })) return;
+			const policy = await sidecar.policy({ ...usage, baseline: state.baseline, retryAfter: state.retryAfter });
+			if (!policy.idleEligible) return;
 			await queue(sessionID, state, usage, "idle");
 		});
 	}
@@ -603,9 +607,10 @@ export async function createAutoController(
 			}
 			const baseline = state.stageBaseline ?? usage.used;
 			const growth = usage.used - baseline;
-			const minimumUsed = Math.ceil((usage.window / 100) * 30);
-			const minimumGrowth = stageGrowthRequired(usage.window);
-			if (!stageEligible({ ...usage, baseline: state.stageBaseline, retryAfter: state.retryAfter })) {
+			const policy = await sidecar.policy({ ...usage, baseline: state.stageBaseline, retryAfter: state.retryAfter });
+			const minimumUsed = policy.usedThreshold;
+			const minimumGrowth = policy.stageGrowth;
+			if (!policy.stageEligible) {
 				return `Stage compaction skipped: measured ${usage.used}/${usage.window}, growth ${growth}; requires used >= ${minimumUsed} tokens (30% of window) and growth >= ${minimumGrowth} tokens (15% of window) since baseline ${baseline}.`;
 			}
 			state.stageSignal = summary;
@@ -777,7 +782,7 @@ export async function createAutoController(
 			const pendingOther = state.pendingID !== undefined && !ownsPending;
 			if (ownsPending && state.pendingSource === "stage" && state.pendingSummary) {
 				stageContinuation = {
-					id: stageContinuationID(sessionID, state.generation + 1),
+					id: await sidecar.stageContinuationID(sessionID, state.generation + 1),
 					summary: state.pendingSummary,
 				};
 			}

@@ -1,6 +1,7 @@
 import type { Plugin } from "@opencode/plugin";
 import { createAutoController } from "./auto-controller.js";
 import { contextLine } from "./context-usage.js";
+import { startCompactSidecar } from "./sidecar.js";
 import { modelWindow, type ModelList, type StoredMessage } from "./usage-source.js";
 
 const stageNudge =
@@ -21,7 +22,11 @@ const plugin: Plugin.Plugin = {
 	async setup(ctx) {
 		const snapshots = new Map<string, Snapshot>();
 		let models: ModelList | undefined = await ctx.model.list().catch(() => undefined);
-		const auto = await createAutoController(ctx, () => models, (sessionID) => snapshots.get(sessionID)?.model);
+		const sidecar = await startCompactSidecar();
+		const auto = await createAutoController(ctx, () => models, (sessionID) => snapshots.get(sessionID)?.model, sidecar).catch(async (error) => {
+			await sidecar.close().catch(() => undefined);
+			throw error;
+		});
 		const controller = new AbortController();
 		const eventTypes = ["model.updated", "session.compaction.started", "session.compaction.ended", "session.compaction.failed"] as const;
 		const eventTask = (async () => {
@@ -164,6 +169,7 @@ const plugin: Plugin.Plugin = {
 			await tools.dispose();
 			await eventTask;
 			auto.dispose();
+			await sidecar.close().catch(() => undefined);
 		};
 	},
 };
