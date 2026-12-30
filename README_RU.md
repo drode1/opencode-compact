@@ -45,10 +45,10 @@
 
 ## Установка
 
-В массиве `plugins` файла `opencode.json` укажите выпущенный тег:
+В массиве `plugins` файла `opencode.json` укажите выпущенный тег по SSH-адресу Forgejo:
 
 ```json
-"git+https://github.com/drode1/opencode-compact.git#vX.Y.Z"
+"git+ssh://git@git.eremezov.ru/e.remezov/opencode-compact.git#vX.Y.Z"
 ```
 
 Например, настройки можно указать в объекте плагина:
@@ -57,12 +57,24 @@
 {
   "plugins": [
     {
-      "package": "git+https://github.com/drode1/opencode-compact.git#vX.Y.Z",
+      "package": "git+ssh://git@git.eremezov.ru/e.remezov/opencode-compact.git#vX.Y.Z",
       "options": { "auto": true }
     }
   ]
 }
 ```
+
+OpenCode сам устанавливает плагин из закреплённого git-тега. Отдельный checkout репозитория не нужен.
+
+## Откат
+
+Для отката замените тег в поле `package` плагина на ранее выпущенный тег, например `v1.0.2`, сохранив тот же SSH-адрес Forgejo, и перезагрузите OpenCode:
+
+```json
+"git+ssh://git@git.eremezov.ru/e.remezov/opencode-compact.git#v1.0.2"
+```
+
+OpenCode устанавливает закреплённую версию при перезагрузке. Для отката достаточно изменить ссылку на версию, удалять файлы плагина не нужно.
 
 ## Разработка
 
