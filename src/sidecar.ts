@@ -78,7 +78,7 @@ function requiredNumber(value: number) {
 export async function startCompactSidecar(): Promise<CompactSidecar> {
 	const child = spawn(resolveSidecarPath(), [], { stdio: ["pipe", "pipe", "pipe"] });
 	let buffer = "";
-	let pending: { resolve(fields: string[]): void; reject(error: Error): void } | undefined;
+	const pending: { resolve(fields: string[]): void; reject(error: Error): void }[] = [];
 	let closed = false;
 	let closeResolve!: () => void;
 	let closeReject!: (error: Error) => void;
@@ -87,12 +87,11 @@ export async function startCompactSidecar(): Promise<CompactSidecar> {
 		closeReject = reject;
 	});
 
+	const rejectPending = (error: Error) => {
+		for (const current of pending.splice(0)) current.reject(error);
+	};
 	const fail = (error: Error) => {
-		if (pending) {
-			const current = pending;
-			pending = undefined;
-			current.reject(error);
-		}
+		rejectPending(error);
 		if (!closed) child.kill();
 	};
 	child.on("error", () => fail(Error("opencode-compact Rust sidecar failed to start")));
@@ -109,12 +108,11 @@ export async function startCompactSidecar(): Promise<CompactSidecar> {
 			if (end < 0) break;
 			const line = buffer.slice(0, end).replace(/\r$/, "");
 			buffer = buffer.slice(end + 1);
-			if (!pending) {
+			const current = pending.shift();
+			if (!current) {
 				fail(Error("opencode-compact sidecar returned an unexpected response"));
 				return;
 			}
-			const current = pending;
-			pending = undefined;
 			try {
 				current.resolve(parseResponse(line));
 			} catch (error) {
@@ -125,20 +123,15 @@ export async function startCompactSidecar(): Promise<CompactSidecar> {
 	child.stderr.resume();
 	child.on("close", (code) => {
 		closed = true;
-		if (pending) {
-			const current = pending;
-			pending = undefined;
-			current.reject(Error(code === 0 ? "opencode-compact sidecar closed unexpectedly" : "opencode-compact Rust sidecar exited unexpectedly"));
-		}
+		rejectPending(Error(code === 0 ? "opencode-compact sidecar closed unexpectedly" : "opencode-compact Rust sidecar exited unexpectedly"));
 		if (code === 0) closeResolve();
 		else closeReject(Error("opencode-compact Rust sidecar exited unexpectedly"));
 	});
 
 	const command = (name: string, fields: string[] = []) => {
 		if (closed) return Promise.reject(Error("opencode-compact sidecar is closed"));
-		if (pending) return Promise.reject(Error("opencode-compact sidecar has an outstanding request"));
 		return new Promise<string[]>((resolve, reject) => {
-			pending = { resolve, reject };
+			pending.push({ resolve, reject });
 			child.stdin.write([PROTOCOL, name, ...fields].join("\t") + "\n");
 		});
 	};

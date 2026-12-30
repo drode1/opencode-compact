@@ -63,6 +63,17 @@ test("compact request ID is stable per session, generation and attempt", async (
 	expect(await sidecar.compactID("ses-test-123", 4, 3)).not.toBe(id);
 });
 
+test("sidecar handles overlapping requests from different sessions in order", async () => {
+	const [policy, id, continuation] = await Promise.all([
+		sidecar.policy({ used: 5500, window: 10_000 }),
+		sidecar.compactID("ses-parallel", 2, 1),
+		sidecar.stageContinuationID("ses-parallel", 3),
+	]);
+	expect(policy.idleEligible).toBe(true);
+	expect(id).toBe("msg_compactauto_ses-parallel_g2_a1");
+	expect(continuation).toBe("msg_compactauto_ses-parallel_g3_continue");
+});
+
 test("lastUsage ignores assistant measurements before the last completed compaction", () => {
 	const before = { type: "assistant", time: { created: 1 }, tokens: { input: 7000, output: 0, reasoning: 0, cache: { read: 0 } } };
 	const compaction = { type: "compaction", status: "completed", time: { created: 2 } };
