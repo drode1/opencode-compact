@@ -480,6 +480,15 @@ test("completed compaction establishes a new measured baseline before idle thres
 	await host.idle("session");
 	expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toHaveLength(1);
 
+	// Above 55% of the window, but less than 30% above the baseline.
+	host.setStored("session", [
+		{ type: "compaction", status: "completed", time: { created: startedAt + 1 } },
+		measured(6400, startedAt + 3),
+	]);
+	await host.request("session");
+	await host.idle("session");
+	expect(compactIDs(host)).toEqual([id]);
+
 	host.setStored("session", [
 		{ type: "compaction", status: "completed", time: { created: startedAt + 1 } },
 		measured(6500, startedAt + 3),
