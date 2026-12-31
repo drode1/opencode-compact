@@ -9,7 +9,7 @@ import path from "node:path";
 
 const cli = process.env.OPENCODE_CLI ?? "/Applications/OpenCode Dev.app/Contents/Resources/opencode-cli";
 const projectRoot = path.resolve(import.meta.dirname, "..");
-const expectedVersion = process.env.OPENCODE_EXPECTED_VERSION ?? "v0.0.0-dev-1582";
+const expectedVersion = process.env.OPENCODE_EXPECTED_VERSION ?? "2.7.0";
 const version = spawnSync(cli, ["--version"], { encoding: "utf8" });
 assert.equal(version.status, 0, version.stderr);
 assert.ok(version.stdout.includes(expectedVersion), `Expected ${expectedVersion}, got ${version.stdout.trim()}`);
@@ -713,7 +713,7 @@ try {
 	console.log("PASS: synthetic continuation measured 20,030 tokens after compaction (75,000-token simulated reduction); this does not guarantee real-provider savings.");
 	console.log("PASS: idle at 120,000/200,000 measured tokens completed one automatic queued compaction.");
 	console.log("PASS: two user messages queued during compaction reached the model in FIFO order; no duplicate compaction cycle.");
-	console.log("PASS: this CLI probe used only loopback; the in-memory Fleet receiver transport check is exercised by npm test, with no Fleet endpoint configured.");
+	console.log("PASS: this CLI probe used only loopback.");
 	console.log("experimental.step registration: " + (stepProbeOutput.includes("accepted") ? "accepted" : "rejected") + "; callback events observed: " + stepEvents.length + ".");
 	console.log(`Observed local model requests: ${modelRequests.length}; isolated data/logs: ${runDir}`);
 } catch (error) {

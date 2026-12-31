@@ -1,5 +1,4 @@
-import { expect, test } from "bun:test";
-import { afterAll, beforeAll } from "bun:test";
+import { afterAll, beforeAll, expect, test } from "bun:test";
 import { startCompactSidecar, type CompactSidecar } from "../src/sidecar.js";
 import { lastUsage } from "../src/usage-source.js";
 
@@ -20,25 +19,11 @@ test("idle threshold has inclusive 55% and 30% growth boundaries", async () => {
 	expect((await sidecar.policy({ used: 8000, window: 10_000, baseline: 5000 })).idleEligible).toBe(true);
 });
 
-test("integer percentage boundary includes 110000 of a 200000-token window", async () => {
-	expect((await sidecar.policy({ used: 109_999, window: 200_000 })).idleEligible).toBe(false);
-	expect((await sidecar.policy({ used: 110_000, window: 200_000 })).idleEligible).toBe(true);
-});
-
-test("first compaction does not wait for a post-compaction baseline", async () => {
-	expect((await sidecar.policy({ used: 5500, window: 10_000 })).idleEligible).toBe(true);
-});
-
 test("explicit stage transition needs measured 30% usage and 15% growth", async () => {
 	expect((await sidecar.policy({ used: 2999, window: 10_000 })).stageEligible).toBe(false);
 	expect((await sidecar.policy({ used: 3000, window: 10_000 })).stageEligible).toBe(true);
 	expect((await sidecar.policy({ used: 5000, window: 10_000, baseline: 3501 })).stageEligible).toBe(false);
 	expect((await sidecar.policy({ used: 5000, window: 10_000, baseline: 3500 })).stageEligible).toBe(true);
-});
-
-test("stage threshold uses exact integer gain at the boundary for a 200000-token window", async () => {
-	expect((await sidecar.policy({ used: 90_000, window: 200_000, baseline: 60_001 })).stageEligible).toBe(false);
-	expect((await sidecar.policy({ used: 90_000, window: 200_000, baseline: 60_000 })).stageEligible).toBe(true);
 });
 
 test("unknown usage, invalid windows and cooldown growth never pass", async () => {

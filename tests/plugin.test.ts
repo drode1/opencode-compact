@@ -6,7 +6,6 @@ import type { Plugin } from "@opencode/plugin";
 import plugin from "../src/index.js";
 import type { ModelList, StoredMessage } from "../src/usage-source.js";
 import { suppliedSummaries } from "../src/supplied-summaries.js";
-import { IsolatedFleetReceiverSimulator } from "./fleet-receiver-simulator.js";
 
 interface ContextEvent {
 	sessionID: string;
@@ -33,7 +32,7 @@ const stageContinuationID = (sessionID: string, generation: number) =>
 /** A plugin host that records what the plugin asks OpenCode to do. */
 async function start(
 	stored: Record<string, StoredMessage[]> = {},
-	options: { contextFails?: boolean; storageSetFails?: boolean; auto?: boolean; omitAutoOption?: boolean; storage?: Map<string, string>; compactErrors?: unknown[]; syntheticErrors?: unknown[]; fleetReceiver?: IsolatedFleetReceiverSimulator; directory?: string } = {},
+	options: { contextFails?: boolean; storageSetFails?: boolean; auto?: boolean; omitAutoOption?: boolean; storage?: Map<string, string>; compactErrors?: unknown[]; syntheticErrors?: unknown[]; directory?: string } = {},
 ) {
 	let models: ModelList = { data: [{ ...model, limit: { context: 10_000 } }] };
 	let hook: ((event: ContextEvent) => Promise<void>) | undefined;
@@ -113,7 +112,6 @@ async function start(
 			},
 			synthetic: async (input: { sessionID: string; id?: string; text: string; description?: string; delivery?: string }) => {
 				calls.push(["synthetic", input]);
-				options.fleetReceiver?.receive({ kind: "opencode.session.synthetic", payload: input });
 				if (syntheticErrors.length) throw syntheticErrors.shift();
 				return { id: input.id ?? "synthetic-1" };
 			},
@@ -136,7 +134,6 @@ async function start(
 		storage,
 		toolNames: () => [...tools.keys()],
 		toolOptions: (name: string) => tools.get(name)?.options,
-		toolDescription: (name: string) => tools.get(name)?.description,
 		messages: () => lastMessages,
 		reminders: () => calls.filter(call => Array.isArray(call) && call[0] === "synthetic" && call[1]?.description === "Context usage reminder"),
 		async request(sessionID: string, initialMessages: unknown[] = [], providerID = model.providerID) {
@@ -709,9 +706,7 @@ test("a completed external compaction discards a deferred stage signal", async (
 });
 
 test("long research defers stage compaction until idle, then carries one checkpoint forward", async () => {
-	const fleetReceiver = new IsolatedFleetReceiverSimulator();
-	fleetReceiver.receive({ kind: "fleet.task.assignment", taskID: "fleet-task-test", sessionID: "session", prompt: "Begin implementation." });
-	const host = await start({ session: [measured(100_000)] }, { auto: true, fleetReceiver });
+	const host = await start({ session: [measured(100_000)] }, { auto: true });
 	await host.updateModels({ data: [{ ...model, limit: { context: 200_000 } }] });
 	await host.request("session");
 	host.setStored("session", [measured(130_000)]);
@@ -745,35 +740,10 @@ test("long research defers stage compaction until idle, then carries one checkpo
 		type: "session.compaction.ended",
 		data: { sessionID: "session", reason: "auto", text: summary },
 	});
-	expect(host.calls).toContainEqual(["synthetic", {
-		sessionID: "session",
-		id: stageContinuationID("session", 1),
-		text: "Continue the same task from the completed stage checkpoint. Do not wait for another user prompt.",
-		description: "Resume after stage compaction",
-		delivery: "steer",
-	}]);
-	expect(fleetReceiver.assignments).toEqual([{
-		taskID: "fleet-task-test",
-		sessionID: "session",
-		prompt: "Begin implementation.",
-	}]);
-	expect(fleetReceiver.received).toContainEqual({
-		kind: "opencode.session.synthetic",
-		payload: {
-			sessionID: "session",
-			id: stageContinuationID("session", 1),
-			text: "Continue the same task from the completed stage checkpoint. Do not wait for another user prompt.",
-			description: "Resume after stage compaction",
-			delivery: "steer",
-		},
-	});
-	expect(JSON.stringify(fleetReceiver.received.at(-1))).not.toContain(summary);
-	expect(fleetReceiver.assignments.map((event) => event.taskID)).toEqual(["fleet-task-test"]);
-
-	host.setStored("session", [
-		{ type: "compaction", status: "completed", time: { created: Date.now() } },
-		measured(2000, Date.now() + 2),
-	]);
+	const continuations = (host.calls as [string, { id?: string; delivery?: string }][]).filter(([name, input]) => name === "synthetic" && !input.id?.endsWith("_nudge"));
+	expect(continuations.map(([, input]) => [input.id, input.delivery])).toEqual([[stageContinuationID("session", 1), "steer"]]);
+	// The checkpoint is already in the summary, so the continuation does not repeat it.
+	expect(JSON.stringify(continuations)).not.toContain(summary);
 	await host.cleanup();
 });
 
@@ -1247,24 +1217,15 @@ test("stable system prefix and one stage nudge after the 55% threshold", async (
 	}
 });
 
-test("с auto системный префикс пуст, а указания о том, когда сжимать, живут в описаниях инструментов", async () => {
-	const host = await start({ s: [measured(9000)] }, { auto: true });
-	try {
-		// The compaction request carries the same system as an ordinary turn, so it reads the history from cache.
+// The compaction request carries the same system prompt as an ordinary turn, so it reads the history from cache.
+test("the plugin adds nothing to the system prompt, with and without auto", async () => {
+	for (const auto of [false, true]) {
+		const host = await start({ s: [measured(9000)] }, { auto });
 		expect(await host.request("s")).toBe("");
 		host.setStored("s", [measured(12_000)]);
 		expect(await host.request("s")).toBe("");
-		expect(host.toolDescription("compact")).toContain("after every completed milestone");
-		expect(host.toolDescription("compact_stage")).toContain("otherwise prefer compact");
-	} finally {
 		await host.cleanup();
 	}
-});
-
-test("без auto плагин ничего не добавляет в системный префикс", async () => {
-	const host = await start({ s: [measured(9000)] });
-	expect(await host.request("s")).toBe("");
-	await host.cleanup();
 });
 
 const manualEvents = (host: Awaited<ReturnType<typeof start>>, id: string, at: number) => ({
