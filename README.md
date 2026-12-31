@@ -7,7 +7,7 @@
 
 > **Disclaimer.** This is an independent plugin. It is not affiliated with, endorsed by or maintained by the OpenCode project or Anomaly.
 
-A tool that lets the agent compact its context at the boundary between work stages, in OpenCode and OpenCode.
+A tool that lets the agent compact its context at the boundary between work stages, in OpenCode. It needs OpenCode 2.5.1 or newer and is checked on 2.7.0.
 
 ## Source
 
@@ -21,7 +21,7 @@ Like OpenCode, it uses the smaller of the non-zero `limit.input` and `limit.cont
 
 ### Runtime architecture
 
-The package includes a pinned Rust sidecar and starts it over line-oriented stdio RPC. Rust owns the compaction threshold policy and stable compaction IDs used by the installed plugin runtime. TypeScript remains the thin OpenCode adapter for hooks, session storage, model/message reads, tool registration and response serialization. `npm run bundle:sidecar` builds the host-platform binary into `dist/sidecar/<platform>-<arch>/`. `npm run bundle:release` is reserved for the release workflow and requires a `linux-x64` runner; the release checks `dist/sidecar/linux-x64/compact-sidecar` and the same path in `npm pack --ignore-scripts`. Published release tags contain Linux x64 only. Build the package locally on macOS or Windows when that platform is required. There is no JavaScript policy fallback.
+The package includes a pinned Rust sidecar and starts it over line-oriented stdio RPC. Rust owns the compaction threshold policy and stable compaction IDs used by the installed plugin runtime. TypeScript remains the thin OpenCode adapter for hooks, session storage, model/message reads, tool registration and response serialization. `npm run bundle:sidecar` builds the host-platform binary into `dist/sidecar/<platform>-<arch>/`. `npm run bundle:release` is reserved for the release workflow and requires a `linux-x64` runner. Release tags carry the sidecar for macOS arm64 and Linux x64; on another platform build it locally. There is no JavaScript policy fallback: without the sidecar the plugin does not load. If it stops later, the plugin starts it again, and a model turn does not fail because of it.
 
 - `context_usage()` returns the last snapshot of the session and the number of model requests since the plugin started or since the last `compact`.
 - From 80% of the window the `context_usage` answer suggests finishing the stage and calling `compact({summary})`. The reminder itself does not compact anything.
@@ -38,14 +38,16 @@ The package includes a pinned Rust sidecar and starts it over line-oriented stdi
 - The plugin declines OpenCode's background summaries. OpenCode normally writes one from 60,000 tokens before its automatic threshold and later uses it in place of the agent's text, without calling the hook. Declining happens before the model request and costs no tokens; the server log gets a `background compaction failed` warning, at most two per cycle. The price is that native automatic compaction, right at the threshold, waits for its summary to be written.
 - Models of the `cursor` provider keep the conversation on their side and normally compact it with their own summary. When the provider announces that it accepts a supplied summary, the agent's text becomes the summary there too, and the next turn starts a new Cursor conversation from it and the recent messages; the order of the two plugins in `opencode.json` does not matter. With an older provider `compact` still runs mid-turn, but Cursor writes the summary and the agent's text, a stage checkpoint included, stays in the session instructions until the next completed compaction.
 - `checkpoint` and `compact-auto-stage` entries left in the instructions by earlier versions are removed by the next `compact` or after any completed compaction.
-- After a successful stage compaction, the plugin sends one stable-ID synthetic continuation with `delivery: "steer"`. On isolated OpenCode Dev `v0.0.0-dev-1564`, the probe observed the next model request without another CLI or user prompt. The synthetic input is a control continuation, not a new user task, and may not appear as an ordinary stored context message; the probe checks the following model request instead. Its text and description stay generic; the full checkpoint is in the compaction summary, or in the `compact-auto-stage` session instructions entry for `cursor` models. This server behavior is version-dependent and has not been verified on `v0.0.0-dev-1554` in this environment.
+- After a successful stage compaction, the plugin sends one stable-ID synthetic continuation with `delivery: "steer"`. The probe on OpenCode 2.7.0 observes the next model request without another CLI or user prompt. The synthetic input is a control continuation, not a new user task, and may not appear as an ordinary stored context message; the probe checks the following model request instead. Its text and description stay generic; the full checkpoint is in the compaction summary, or in the `compact-auto-stage` session instructions entry for `cursor` models.
+- When OpenCode's event stream breaks, automatic compaction stays off until the next start of the plugin, because a missed event could cause a duplicate. The stream is opened again after a second, and manual `compact` keeps working.
+- The state of a session (request IDs, thresholds, a summary that is still waiting) is kept in OpenCode's plugin storage and removed when the session is deleted.
 - After any compaction, the first measured response establishes a new baseline. A failed automatic request waits for 5% more measured usage before retrying. After three failed attempts, automatic compaction disables itself, while manual `compact` remains available.
 
 Automatic compaction stays off when `auto` is omitted or set to `false`; set `"options": { "auto": true }` to opt in.
 
 ## Install
 
-Add a released tag to the `plugins` array in `opencode.json` using the Forgejo SSH remote:
+Add a released tag to the `plugins` array in `opencode.json` using the GitHub SSH address:
 
 ```json
 "git+ssh://git@github.com/drode1/opencode-compact.git#vX.Y.Z"
@@ -68,7 +70,7 @@ OpenCode installs the plugin directly from the pinned git tag. No separate repos
 
 ## Rollback
 
-To roll back, replace the tag in the plugin `package` entry with a previously released tag, for example `v1.0.2`, keeping the same Forgejo SSH URL, then reload OpenCode:
+To roll back, replace the tag in the plugin `package` entry with a previously released tag, for example `v1.0.2`, keeping the same SSH URL, then reload OpenCode:
 
 ```json
 "git+ssh://git@github.com/drode1/opencode-compact.git#v1.0.2"
@@ -83,17 +85,17 @@ npm ci
 npm run check   # typecheck, bun tests, version check
 ```
 
-The opt-in local CLI probe defaults to OpenCode Dev `v0.0.0-dev-1554` and a loopback-only synthetic model. It creates sessions in an isolated temporary data directory, checks the exact 30,000-token growth boundary for a 200,000-token window, observes a simulated decrease from 95,030 to 20,030 tokens, and verifies one checkpoint-bearing continuation without a second CLI prompt or duplicate compaction. It also checks queued-message order during compaction. The in-memory Fleet receiver simulator checks payload shape and that a synthetic control payload is not classified as a task assignment. It does not test actual Fleet events, delivery, authentication or end-to-end integration; no Fleet endpoint is configured or contacted. These token counts are synthetic probe measurements, not a promise of real-provider savings. The installed local CLI was `v0.0.0-dev-1564`; `v0.0.0-dev-1554` was not available, so the successful run used the explicit `OPENCODE_EXPECTED_VERSION=v0.0.0-dev-1564` override. The probe is not part of `npm run check`:
+The opt-in local CLI probe runs a real OpenCode (2.7.0 by default) with a loopback-only synthetic model. It creates sessions in an isolated temporary data directory, checks the exact 30,000-token growth boundary for a 200,000-token window, observes a simulated decrease from 95,030 to 20,030 tokens, and verifies one checkpoint-bearing continuation without a second CLI prompt or duplicate compaction. It also checks queued-message order during compaction. These token counts are synthetic probe measurements, not a promise of real-provider savings. The probe is not part of `npm run check`.
 
-The probe also covers `compact` itself: a call mid-turn, a second call while one is pending, a failed and a cancelled compaction, `fresh`, and a session where OpenCode has already started a background summary. These scenarios passed on OpenCode 2.6.7.
+The probe also covers `compact` itself: a call mid-turn, a second call while one is pending, a failed and a cancelled compaction, `fresh`, and a session where OpenCode has already started a background summary. All scenarios passed on OpenCode 2.7.0.
 
-The probe also observes runtime `experimental.step`: registration was accepted and nine callbacks exposed `sessionID`, `first` and `messages` on the tested `v0.0.0-dev-1564`. This hook is experimental and absent from the public `@opencode/plugin` 2.5.1 hook types, so its payload and availability are not a stable contract and production code does not rely on it.
+The probe also registers the experimental `experimental.step` hook to see whether it is available; the plugin itself does not rely on it.
 
 ```sh
 node scripts/probe-compact-auto-local.mjs
 ```
 
-Use `OPENCODE_CLI` to point to the CLI binary, `OPENCODE_EXPECTED_VERSION` to explicitly allow its reported version instead of the default `v0.0.0-dev-1554`, or `OPENCODE_AUTO_TEST_DIR` to choose the temporary parent directory.
+Use `OPENCODE_CLI` to point to the CLI binary, `OPENCODE_EXPECTED_VERSION` to allow another reported version than the default `2.7.0`, and `OPENCODE_AUTO_TEST_DIR` to choose the temporary parent directory.
 
 ## License
 
