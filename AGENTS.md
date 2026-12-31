@@ -1,58 +1,58 @@
 # opencode-compact
 
-Плагин OpenCode на `@opencode/plugin`: строка о заполнении окна в каждом запросе модели, инструменты `context_usage` и `compact`. Поведение для пользователя описано в `README.md`.
+OpenCode plugin on `@opencode/plugin`: a line about context window usage in every model request, and the tools `context_usage` and `compact`. The behavior for the user is described in `README.md`.
 
-## Структура
+## Structure
 
-- `src/index.ts` - точка входа: хуки `context` и `compaction`, инструменты, обновление окон по `model.updated`, cleanup.
-- `src/context-usage.ts` - формат ответа `context_usage`, порог напоминания 80%, время и длительность.
-- `src/sidecar.ts` - тонкий line-oriented stdio RPC-адаптер к упакованному Rust sidecar.
-- `rust/compact-core/` - Rust policy и генерация стабильных ID; `src/auto-controller.ts` вызывает их через sidecar.
-- `src/usage-source.ts` - чтение токенов из сохранённых сообщений сессии и окна из реестра моделей. Типы описывают только читаемые поля API.
-- `src/supplied-summaries.ts` - договорённость с провайдером, который сжимает разговор сам (Cursor): единственный общий для плагинов объект, `Symbol.for("opencode.host.supplied-summaries")`. Меняй его только вместе с провайдером.
-- `tests/` - `bun test`. `plugin.test.ts` запускает плагин с поддельным `ctx` и проверяет инструменты и cleanup.
-- `scripts/probe-compact-inbox.ts` - ручная проверка контракта сервера на живом OpenCode (`npm run probe:live`). В `check` не входит и создаёт синтетические сессии.
-- `.deploy/` и `.forgejo/workflows/ci.yml` - общий эталон CI плагинов. Меняй их только вместе с эталоном, без локальных отличий.
+- `src/index.ts` - entry point: the `context` and `compaction` hooks, the tools, window updates on `model.updated`, cleanup.
+- `src/context-usage.ts` - the `context_usage` answer format, the 80% reminder threshold, time and duration.
+- `src/sidecar.ts` - thin line-oriented stdio RPC adapter to the packaged Rust sidecar.
+- `rust/compact-core/` - the Rust policy and generation of stable IDs; `src/auto-controller.ts` calls them through the sidecar.
+- `src/usage-source.ts` - reads tokens from the stored session messages and the window from the model registry. The types describe only the API fields that are read.
+- `src/supplied-summaries.ts` - the agreement with a provider that compacts the conversation itself (Cursor): the only object shared between plugins, `Symbol.for("opencode.host.supplied-summaries")`. Change it only together with the provider.
+- `tests/` - `bun test`. `plugin.test.ts` starts the plugin with a fake `ctx` and checks the tools and cleanup.
+- `scripts/probe-compact-inbox.ts` - a manual check of the server contract on a live OpenCode (`npm run probe:live`). It is not part of `check` and creates synthetic sessions.
+- `.deploy/` and `.forgejo/workflows/ci.yml` - the shared CI template of the plugins. Change them only together with the template, with no local differences.
 
-Основной репозиторий - Forgejo `e.remezov/opencode-compact` (`origin`). GitHub `drode1/opencode-compact` - зеркало, напрямую в него не отправляй.
+The primary repository is Forgejo `e.remezov/opencode-compact` (`origin`). GitHub `drode1/opencode-compact` is a mirror; do not push to it directly.
 
-## Правила кода
+## Code rules
 
-- Только публичный API `@opencode/plugin`. Плагин не удаляет и не переписывает историю сессии: `compact` ставит штатное сжатие с `delivery: "steer"`, а хук `compaction` отдаёт текст агента как сводку. Хук отвечает только на собственный запрос плагина. Провайдер `cursor` пишет сводку сам: если он не объявил, что принимает готовую, текст агента лежит в инструкциях сессии.
-- Неизмеренное число остаётся `unknown`, его не заменяет оценка.
-- Состояние плагина живёт внутри `setup`, без модульных глобальных переменных.
-- Пороговая политика и генерация ID выполняются в Rust sidecar. TypeScript оставляет только host callbacks, Storage, сериализацию и регистрацию инструментов.
-- Для локальной проверки сначала собери sidecar командой `npm run bundle:sidecar`; JavaScript fallback на policy не используется.
-- Bun и `@types/bun` закреплены точной версией в `devDependencies`. Обновляй их вместе и с `package-lock.json`.
+- Use only the public API of `@opencode/plugin`. The plugin does not delete or rewrite session history: `compact` queues the standard compaction with `delivery: "steer"`, and the `compaction` hook returns the agent's text as the summary. The hook answers only the plugin's own request. The `cursor` provider writes the summary itself: if it has not announced that it accepts a ready one, the agent's text stays in the session instructions.
+- A number that was not measured stays `unknown`. An estimate never replaces it.
+- Plugin state lives inside `setup`, with no module-level globals.
+- The threshold policy and ID generation run in the Rust sidecar. TypeScript keeps only host callbacks, Storage, serialization, and tool registration.
+- For a local check, first build the sidecar with `npm run bundle:sidecar`. There is no JavaScript fallback for the policy.
+- Bun and `@types/bun` are pinned to an exact version in `devDependencies`. Update them together and with `package-lock.json`.
 
-## Проверка и выпуск
+## Checks and release
 
-- `npm run check` - typecheck, тесты и сверка версий. Его же запускает job `validate`.
-- Версию вручную не меняй. Job `release` из `.forgejo/workflows/ci.yml` на push в `main` поднимает patch-версию в `package.json`, `package-lock.json` и `.version-bump.json`, ставит тег `vX.Y.Z` и создаёт релиз Forgejo. На GitHub релиз по тегу из зеркала публикует `github-release.yml`.
-- OpenCode подключает плагин по тегу: `git+ssh://git@github.com/drode1/opencode-compact.git#vX.Y.Z`.
+- `npm run check` - typecheck, tests, and version comparison. The `validate` job runs the same command.
+- Do not change the version by hand. On a push to `main`, the `release` job from `.forgejo/workflows/ci.yml` bumps the patch version in `package.json`, `package-lock.json` and `.version-bump.json`, creates the tag `vX.Y.Z`, and creates the Forgejo release. On GitHub, `github-release.yml` publishes the release from the mirrored tag.
+- OpenCode installs the plugin by tag: `git+ssh://git@github.com/drode1/opencode-compact.git#vX.Y.Z`.
 
-## Политика версий
+## Version policy
 
-Версии следуют Semantic Versioning (`MAJOR.MINOR.PATCH`):
+Versions follow Semantic Versioning (`MAJOR.MINOR.PATCH`):
 
-- PATCH - исправления ошибок и обратно совместимые корректировки.
-- MINOR - обратно совместимые функции и дополнения.
-- MAJOR - ломающие изменения, несовместимые миграции, полная переделка и крупные функции, которые таковыми назначил оператор. Это действует и для версий `0.x`.
-- Изменения только документации или внутренних тестов не меняют версию, если политика репозитория не говорит иного. Заголовок последнего коммита такого push в `main` заканчивай `[skip ci]`, иначе job `release` выпустит patch-версию.
+- PATCH - bug fixes and backward-compatible corrections.
+- MINOR - backward-compatible features and additions.
+- MAJOR - breaking changes, incompatible migrations, a full redesign, and large features that the operator designated as such. This also applies to `0.x` versions.
+- Documentation-only changes and internal test-only changes do not change the version unless repository policy says otherwise. End the subject of the last commit of such a push to `main` with `[skip ci]`; otherwise the `release` job releases a patch version.
 
-Перед каждым выпуском:
+Before every release:
 
-1. Определи уровень (PATCH, MINOR или MAJOR) по всем изменениям с прошлого тега и запиши выбор с причиной в задаче.
-2. Проверь, что авторитетная версия в `.version-bump.json`, версии в `package.json` и `package-lock.json` и метаданные выпуска соответствуют выбранному уровню, а тег, версия пакета и версия GitHub Release совпадают.
-3. Укажи выбранный уровень и причину в заметках выпуска. GitHub Release получает автоматические заметки, поэтому после его создания допиши их в описание на GitHub.
+1. Determine the bump (PATCH, MINOR or MAJOR) from all changes since the previous tag, and record the choice and the reason in the task.
+2. Check that the authoritative version in `.version-bump.json`, the versions in `package.json` and `package-lock.json`, and the release metadata match the selected bump, and that the tag, the package version, and the GitHub Release version match.
+3. State the selected bump and the reason in the release notes. A GitHub Release gets automatic notes, so add them to its description on GitHub after it is created.
 
-Как это сочетается с job `release`:
+How this works with the `release` job:
 
-- PATCH: версию вручную не меняй, job поднимет её сам.
-- MINOR и MAJOR - единственное исключение из правила «Версию вручную не меняй»: до push в `main` задай новую версию командой `npm run version:bump -- X.Y.Z` (для MINOR `X.(Y+1).0`, для MAJOR `(X+1).0.0`), проверь `npm run check` и закоммить изменённые манифесты без `[skip ci]`. Если тега `vX.Y.Z` ещё нет, job выпускает именно эту версию без дополнительного patch-инкремента.
+- PATCH: do not change the version by hand, the job bumps it.
+- MINOR and MAJOR are the only exception to "do not change the version by hand": before the push to `main`, set the new version with `npm run version:bump -- X.Y.Z` (`X.(Y+1).0` for MINOR, `(X+1).0.0` for MAJOR), run `npm run check`, and commit the changed manifests without `[skip ci]`. If the tag `vX.Y.Z` does not exist yet, the job releases exactly this version with no extra patch increment.
 
-## Sidecar в теге
+## Sidecar in the tag
 
-OpenCode ставит плагин из Git без сборки, поэтому тег должен содержать `dist/sidecar/darwin-arm64` и `dist/sidecar/linux-x64`. После любой правки в `rust/` запустите на Mac `node .deploy/tag-sidecars.mjs build` и закоммитьте подготовленные файлы. Выпуск останавливается на `node .deploy/tag-sidecars.mjs check`, если файла нет или он старше исходников Rust.
+OpenCode installs a Git plugin without building it, so the tag must hold `dist/sidecar/darwin-arm64` and `dist/sidecar/linux-x64`. After any change in `rust/`, run `node .deploy/tag-sidecars.mjs build` on a Mac and commit the staged files. The release stops at `node .deploy/tag-sidecars.mjs check` when a sidecar is missing or older than the Rust sources.
 
-Не добавляй в `package.json` скрипты `build`, `prepare`, `prepack`, `install`, `preinstall`, `postinstall`: при установке из Git npm тогда запускает вложенный `npm install`, а OpenCode его не выполняет и не загружает плагин.
+Do not add `build`, `prepare`, `prepack`, `install`, `preinstall` or `postinstall` to the `package.json` scripts: on an install from Git, npm then runs a nested `npm install`, and OpenCode does not run it and does not load the plugin.
