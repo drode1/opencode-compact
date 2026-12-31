@@ -48,7 +48,6 @@ async function start(
 	let wake: () => void = () => undefined;
 	let subscription: AbortSignal | undefined;
 	const subscribed = Promise.withResolvers<void>();
-	const eventFailureSeen = Promise.withResolvers<void>();
 
 	const ctx = {
 		location: { directory: options.directory ?? "/project" },
@@ -56,7 +55,6 @@ async function start(
 		storage: {
 			get: async (key: string) => storage.get(key),
 			set: async (key: string, value: string) => {
-				if (key === "compact-auto:v1:events-unavailable") eventFailureSeen.resolve();
 				if (options.storageSetFails) throw new Error("storage unavailable");
 				storage.set(key, value);
 			},
@@ -190,7 +188,7 @@ async function start(
 			const done = Promise.withResolvers<void>();
 			queue.push({ error: new Error("event stream lost"), done });
 			wake();
-			return done.promise.then(() => options.auto ? eventFailureSeen.promise : undefined);
+			return done.promise.then(() => Bun.sleep(0));
 		},
 		subscription: () => subscription,
 		cleanup,
@@ -895,6 +893,36 @@ test("event loss disables auto-compact without disabling the manual tool", async
 	await host.idle("session");
 	expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toHaveLength(0);
 	expect(await host.tool("compact", "session", { summary: "Still available" })).toStartWith("Compaction queued");
+	await host.cleanup();
+});
+
+test("event loss turns automatic compaction off until the next start, not for good", async () => {
+	const storage = new Map([["compact-auto:v1:events-unavailable", "left by 1.0.5"]]);
+	const options = { auto: true, storage };
+	const first = await start({ session: [measured(6000)] }, options);
+	await first.request("session");
+	expect(await first.tool("context_usage", "session")).not.toContain("disabled");
+	await first.failEvents();
+	await first.request("session");
+	await first.idle("session");
+	expect(await first.tool("context_usage", "session")).toContain("auto-compact disabled");
+	expect(await first.tool("compact_stage", "session", { summary: "s" })).toContain("disabled");
+	expect(compactIDs(first)).toEqual([]);
+	await first.cleanup();
+
+	const next = await start({ session: [measured(6000)] }, options);
+	await next.request("session");
+	await next.idle("session");
+	expect(compactIDs(next)).toEqual([compactID("session", 0, 1)]);
+	await next.cleanup();
+});
+
+test("events are read again after the stream breaks", async () => {
+	const host = await start({ session: [measured(6000)] });
+	await host.request("session");
+	await host.failEvents();
+	await host.updateModels({ data: [{ ...model, limit: { context: 20_000 } }] });
+	expect(await host.usage("session")).toContain("14000 left of 20000");
 	await host.cleanup();
 });
 

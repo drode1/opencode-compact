@@ -64,7 +64,9 @@ const failureNotice =
 	"Compaction failed or was cancelled; your summary was not applied and the older context is still in place. Check the current session state before continuing.";
 /** Attempts since the last completed compaction after which a failure no longer resumes the task by itself. */
 const MAX_RESUMED_FAILURES = 3;
-const EVENT_FAILURE_KEY = `${STATE_PREFIX}events-unavailable`;
+/** Written by 1.0.5 and earlier: one lost event stream kept automatic compaction off in every project for good. */
+const LEGACY_EVENT_FAILURE_KEY = `${STATE_PREFIX}events-unavailable`;
+const EVENTS_LOST = "compaction event stream lost or unavailable; automatic compaction is disabled";
 const initialState = (): AutoState => ({
 	version: 1,
 	generation: 0,
@@ -106,6 +108,11 @@ function readState(value: unknown): AutoState | undefined {
 		const state = parsed as unknown as AutoState;
 		state.stageBaselinePending ??= true;
 		state.pendingExternalOverlap ??= false;
+		// Events are read again after a restart, so an earlier loss no longer counts.
+		if (state.note === EVENTS_LOST) {
+			state.status = undefined;
+			state.note = undefined;
+		}
 		return state;
 	} catch {
 		return undefined;
@@ -142,7 +149,7 @@ export interface AutoController {
 	readonly enabled: boolean;
 	onIdle(sessionID: string, hasBackground: boolean): Promise<void>;
 	onEvent(event: unknown): Promise<void>;
-	eventLost(): Promise<void>;
+	eventLost(): void;
 	onContext(sessionID: string, messages: readonly StoredMessage[], window?: number): Promise<{ used?: number; stageNudge?: string }>;
 	manual(sessionID: string, input: unknown): Promise<string>;
 	stage(sessionID: string, input: unknown): Promise<string>;
@@ -168,8 +175,7 @@ export async function createAutoController(
 
 	if (enabled) {
 		try {
-			const savedFailure = await ctx.storage.get(EVENT_FAILURE_KEY);
-			if (typeof savedFailure === "string" && savedFailure) eventFailure = savedFailure;
+			await ctx.storage.remove(LEGACY_EVENT_FAILURE_KEY);
 		} catch {
 			eventFailure = "persistent state unavailable; automatic compaction is disabled";
 		}
@@ -203,7 +209,7 @@ export async function createAutoController(
 			states.set(sessionID, state);
 			announce(state);
 		}
-		if (eventFailure) {
+		if (eventFailure && state.status !== "disabled") {
 			state.status = "disabled";
 			state.note = eventFailure;
 		}
@@ -650,7 +656,7 @@ export async function createAutoController(
 		const sessionID = typeof data.sessionID === "string" ? data.sessionID : "";
 		const reason = data.reason;
 		if (!eventID || !sessionID || (reason !== "auto" && reason !== "manual")) {
-			await eventLost();
+			eventLost();
 			return;
 		}
 		let stageContinuation: { id: string; summary: string } | undefined;
@@ -843,21 +849,8 @@ export async function createAutoController(
 		}
 	}
 
-	async function eventLost() {
-		if (!enabled || eventFailure) return;
-		eventFailure = "compaction event stream lost or unavailable; automatic compaction is disabled";
-		try {
-			await ctx.storage.set(EVENT_FAILURE_KEY, eventFailure);
-		} catch {
-			// Keep the in-memory disable even if persistence is unavailable.
-		}
-		for (const [sessionID, state] of states) {
-			await serialized(sessionID, async () => {
-				state.status = "disabled";
-				state.note = eventFailure;
-				await save(sessionID, state);
-			});
-		}
+	function eventLost() {
+		if (enabled) eventFailure ??= EVENTS_LOST;
 	}
 
 	async function status(sessionID: string): Promise<string> {

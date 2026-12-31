@@ -1,9 +1,11 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import type { Plugin } from "@opencode/plugin";
 import { createAutoController } from "./auto-controller.js";
 import { contextLine } from "./context-usage.js";
 import { startCompactSidecar } from "./sidecar.js";
 import { modelWindow, type ModelList, type StoredMessage } from "./usage-source.js";
 
+const RESUBSCRIBE_MS = 1_000;
 const stageNudge =
 	"Measured context usage has reached at least 55% of the current window. If a milestone is complete or stale output has piled up, call compact({summary}) with the assignment word for word, what is not done yet, findings, decisions, files, constraints and next step, then continue. Otherwise continue the current work; this reminder does not itself compact or interrupt.";
 
@@ -36,17 +38,21 @@ const plugin: Plugin.Plugin = {
 			return session?.location !== undefined && session.location.directory !== ctx.location.directory;
 		};
 		const eventTask = (async () => {
-			try {
-				for await (const event of ctx.event.subscribe({ types: eventTypes, signal: controller.signal })) {
-					if (event.type === "model.updated") {
-						models = await ctx.model.list().catch(() => models);
-					} else if (!(await elsewhere(event.data.sessionID))) {
-						await auto.onEvent(event);
+			while (!controller.signal.aborted) {
+				try {
+					for await (const event of ctx.event.subscribe({ types: eventTypes, signal: controller.signal })) {
+						if (event.type === "model.updated") {
+							models = await ctx.model.list().catch(() => models);
+						} else if (!(await elsewhere(event.data.sessionID))) {
+							await auto.onEvent(event).catch(() => auto.eventLost());
+						}
 					}
+				} catch {
+					// Reported below, like a stream that ended.
 				}
-				if (!controller.signal.aborted) await auto.eventLost();
-			} catch {
-				if (!controller.signal.aborted) await auto.eventLost();
+				if (controller.signal.aborted) return;
+				auto.eventLost();
+				await sleep(RESUBSCRIBE_MS, undefined, { signal: controller.signal, ref: false }).catch(() => undefined);
 			}
 		})();
 
