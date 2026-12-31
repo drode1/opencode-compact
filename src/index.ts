@@ -100,7 +100,10 @@ const plugin: Plugin.Plugin = {
 					const ownShellOrCodemode = event.background.some(
 						(work) => work.sessionID === event.sessionID && (work.kind === "shell" || work.kind === "codemode"),
 					);
-					await auto.onIdle(event.sessionID, ownShellOrCodemode);
+					// An error in this hook marks the finished turn as failed.
+					await auto.onIdle(event.sessionID, ownShellOrCodemode).catch((error: unknown) => {
+						console.warn(`opencode-compact: idle check skipped: ${error instanceof Error ? error.message : String(error)}`);
+					});
 				})
 			: undefined;
 

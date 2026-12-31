@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Plugin } from "@opencode/plugin";
 import plugin from "../src/index.js";
 import type { ModelList, StoredMessage } from "../src/usage-source.js";
@@ -893,6 +896,26 @@ test("event loss disables auto-compact without disabling the manual tool", async
 	expect(host.calls.filter((call) => Array.isArray(call) && call[0] === "compact")).toHaveLength(0);
 	expect(await host.tool("compact", "session", { summary: "Still available" })).toStartWith("Compaction queued");
 	await host.cleanup();
+});
+
+test("a sidecar that stops working never fails a turn that has finished", async () => {
+	const directory = mkdtempSync(join(tmpdir(), "opencode-compact-plugin-"));
+	const executable = join(directory, "sidecar");
+	const previous = process.env.OPENCODE_COMPACT_SIDECAR;
+	// It answers the startup check and nothing else.
+	writeFileSync(executable, "#!/bin/sh\nread line && printf 'v1\\tok\\tready\\n'\nread line\nexit 3\n", { mode: 0o755 });
+	process.env.OPENCODE_COMPACT_SIDECAR = executable;
+	try {
+		const host = await start({ session: [measured(6000)] }, { auto: true });
+		await host.request("session");
+		await host.idle("session");
+		expect(compactIDs(host)).toEqual([]);
+		await host.cleanup();
+	} finally {
+		if (previous === undefined) delete process.env.OPENCODE_COMPACT_SIDECAR;
+		else process.env.OPENCODE_COMPACT_SIDECAR = previous;
+		rmSync(directory, { recursive: true, force: true });
+	}
 });
 
 test("manual checkpoint adopts a pending auto compaction after event loss and the next manual can follow completion", async () => {
