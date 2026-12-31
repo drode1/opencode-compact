@@ -926,6 +926,41 @@ test("events are read again after the stream breaks", async () => {
 	await host.cleanup();
 });
 
+test("a deleted session leaves no stored state", async () => {
+	const host = await start({ session: [measured(6000)] });
+	await host.tool("compact", "session", { summary: "Kept" });
+	const id = compactID("session", 0, 1);
+	expect(host.storage.size).toBe(1);
+	expect(suppliedSummaries().requests.has(id)).toBe(true);
+	await host.emit({ id: "gone", type: "session.deleted", data: { sessionID: "session" } });
+	expect(host.storage.size).toBe(0);
+	expect(suppliedSummaries().requests.has(id)).toBe(false);
+	await host.cleanup();
+});
+
+test("a session that comes back from another folder does not reuse a finished request ID", async () => {
+	const storage = new Map<string, string>();
+	const home = await start({}, { storage });
+	const away = await start({}, { storage });
+	const compactOnce = async (host: typeof home, at: number) => {
+		await host.tool("compact", "session", { summary: `summary ${at}` });
+		const id = compactIDs(host).at(-1);
+		await host.emit({ id: `start-${at}`, type: "session.compaction.started", created: at, data: { sessionID: "session", reason: "manual", inputID: id } });
+		await host.emit({ id: `end-${at}`, type: "session.compaction.ended", created: at + 1, data: { sessionID: "session", reason: "manual" } });
+	};
+	const moved = async () => {
+		for (const host of [home, away]) await host.emit({ id: "moved", type: "session.moved", data: { sessionID: "session" } });
+	};
+	await compactOnce(home, 10);
+	await moved();
+	await compactOnce(away, 20);
+	await moved();
+	await compactOnce(home, 30);
+	expect(new Set([...compactIDs(home), ...compactIDs(away)]).size).toBe(3);
+	await home.cleanup();
+	await away.cleanup();
+});
+
 test("a sidecar that stops working never fails a turn that has finished", async () => {
 	const directory = mkdtempSync(join(tmpdir(), "opencode-compact-plugin-"));
 	const executable = join(directory, "sidecar");

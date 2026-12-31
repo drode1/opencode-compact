@@ -30,7 +30,7 @@ const plugin: Plugin.Plugin = {
 			throw error;
 		});
 		const controller = new AbortController();
-		const eventTypes = ["model.updated", "session.compaction.started", "session.compaction.ended", "session.compaction.failed"] as const;
+		const eventTypes = ["model.updated", "session.compaction.started", "session.compaction.ended", "session.compaction.failed", "session.moved", "session.deleted"] as const;
 		// OpenCode sends the events of a session to the plugin of every open folder. Only the one of the session's own
 		// folder queued its compactions, and another one would overwrite the stored state with its older copy.
 		const elsewhere = async (sessionID: string) => {
@@ -43,6 +43,11 @@ const plugin: Plugin.Plugin = {
 					for await (const event of ctx.event.subscribe({ types: eventTypes, signal: controller.signal })) {
 						if (event.type === "model.updated") {
 							models = await ctx.model.list().catch(() => models);
+						} else if (event.type === "session.deleted") {
+							snapshots.delete(event.data.sessionID);
+							await auto.forget(event.data.sessionID, true);
+						} else if (event.type === "session.moved") {
+							await auto.forget(event.data.sessionID, false);
 						} else if (!(await elsewhere(event.data.sessionID))) {
 							await auto.onEvent(event).catch(() => auto.eventLost());
 						}

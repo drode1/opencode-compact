@@ -150,6 +150,7 @@ export interface AutoController {
 	onIdle(sessionID: string, hasBackground: boolean): Promise<void>;
 	onEvent(event: unknown): Promise<void>;
 	eventLost(): void;
+	forget(sessionID: string, deleted: boolean): Promise<void>;
 	onContext(sessionID: string, messages: readonly StoredMessage[], window?: number): Promise<{ used?: number; stageNudge?: string }>;
 	manual(sessionID: string, input: unknown): Promise<string>;
 	stage(sessionID: string, input: unknown): Promise<string>;
@@ -853,6 +854,17 @@ export async function createAutoController(
 		if (enabled) eventFailure ??= EVENTS_LOST;
 	}
 
+	/** Drops the cached state: a moved session is continued by the plugin of its new folder, a deleted one by nobody. */
+	async function forget(sessionID: string, deleted: boolean) {
+		await serialized(sessionID, async () => {
+			const pendingID = states.get(sessionID)?.pendingID;
+			states.delete(sessionID);
+			if (!deleted) return;
+			if (pendingID) withdraw(pendingID);
+			await ctx.storage.remove(`${STATE_PREFIX}${sessionID}`).catch(() => undefined);
+		});
+	}
+
 	async function status(sessionID: string): Promise<string> {
 		if (eventFailure) return ` | auto-compact disabled: ${eventFailure}`;
 		return serialized(sessionID, async () => {
@@ -870,5 +882,5 @@ export async function createAutoController(
 		for (const id of [...announced]) withdraw(id);
 	}
 
-	return { enabled, onIdle, onEvent, eventLost, onContext, manual, stage, onCompaction, dispose, status };
+	return { enabled, onIdle, onEvent, eventLost, forget, onContext, manual, stage, onCompaction, dispose, status };
 }
