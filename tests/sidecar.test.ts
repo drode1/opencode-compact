@@ -30,3 +30,26 @@ exit 3
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+test("closing does not wait for a sidecar that ignores the end of its input", async () => {
+	const root = mkdtempSync(join(tmpdir(), "opencode-compact-sidecar-"));
+	const executable = join(root, "sidecar");
+	const pid = join(root, "pid");
+	writeFileSync(executable, `#!/bin/sh
+echo $$ > '${pid}'
+trap '' TERM
+read line && printf 'v1\\tok\\tready\\n'
+while :; do sleep 0.1; done
+`, { mode: 0o755 });
+	const previous = process.env.OPENCODE_COMPACT_SIDECAR;
+	process.env.OPENCODE_COMPACT_SIDECAR = executable;
+	try {
+		const sidecar = await startCompactSidecar();
+		await sidecar.close().catch(() => undefined);
+		expect(() => process.kill(Number(readFileSync(pid, "utf8")), 0)).toThrow();
+	} finally {
+		if (previous === undefined) delete process.env.OPENCODE_COMPACT_SIDECAR;
+		else process.env.OPENCODE_COMPACT_SIDECAR = previous;
+		rmSync(root, { recursive: true, force: true });
+	}
+});

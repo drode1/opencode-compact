@@ -7,6 +7,7 @@ const PROTOCOL = "v1";
 const MAX_OUTPUT_BYTES = 64 * 1024;
 // The core only computes. No answer in this time means it is stuck.
 const REQUEST_LIMIT_MS = 5_000;
+const CLOSE_LIMIT_MS = 1_000;
 
 export interface PolicyInput {
 	readonly used?: number;
@@ -134,7 +135,7 @@ async function launch(): Promise<LaunchedSidecar> {
 	const fail = (error: Error) => {
 		failed = true;
 		rejectPending(error);
-		if (!closed) child.kill();
+		if (!closed) child.kill("SIGKILL");
 	};
 	child.on("error", () => fail(Error("opencode-compact Rust sidecar failed to start")));
 	child.stdin.on("error", () => fail(Error("opencode-compact sidecar stopped")));
@@ -184,7 +185,7 @@ async function launch(): Promise<LaunchedSidecar> {
 		const response = await command("ping");
 		if (response.length !== 3 || response[2] !== "ready") throw Error("opencode-compact sidecar failed its startup check");
 	} catch (error) {
-		child.kill();
+		child.kill("SIGKILL");
 		await closedPromise.catch(() => undefined);
 		throw error;
 	}
@@ -223,7 +224,9 @@ async function launch(): Promise<LaunchedSidecar> {
 				return;
 			}
 			child.stdin.end();
-			await closedPromise;
+			// It exits at the end of its input. A stuck one must not hold up the reload of the plugin.
+			const timer = setTimeout(() => child.kill("SIGKILL"), CLOSE_LIMIT_MS);
+			await closedPromise.finally(() => clearTimeout(timer));
 		},
 	};
 }
