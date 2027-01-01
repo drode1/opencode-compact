@@ -1,6 +1,7 @@
 {
   "name": "opencode-compact",
   "version": "1.0.7",
+  "description": "Lets the agent compact its context between stages of work in OpenCode",
   "private": true,
   "type": "module",
   "exports": {

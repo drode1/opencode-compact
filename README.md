@@ -1,4 +1,4 @@
-# opencode-compact
+# Compact for OpenCode
 
 <p align="center">
   <a href="README.md">English</a> |
