@@ -103,4 +103,4 @@ MIT, см. [LICENSE](LICENSE).
 
 ## Скриншоты
 
-![Вывод context_usage с напоминанием при 80% и подтверждение приёма запроса compact](docs/screenshots/context-usage-compact.png)
+![Вывод context_usage с напоминанием при 80% и выполненный запрос compact](docs/screenshots/context-usage-compact.png)

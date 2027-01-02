@@ -103,4 +103,4 @@ MIT, see [LICENSE](LICENSE).
 
 ## Screenshots
 
-![context_usage with the 80% reminder and acknowledgement of a compact request](docs/screenshots/context-usage-compact.png)
+![context_usage with the 80% reminder and a completed compact request](docs/screenshots/context-usage-compact.png)
